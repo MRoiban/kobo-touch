@@ -77,5 +77,8 @@ Inside a notebook: next page `swipe 1150 1000 250 1000`, previous page
 - **Writing to the mounted Kobo drive from macOS 27:** never do this (see the
   device safety rules above).
 
-To keep the device available, the user can keep it on the charger and set
-**Settings → Energy saving and privacy** to the longest sleep time.
+To keep the device available: `[DeveloperSettings] ForceWifiOn=true` is set in
+`/mnt/onboard/.kobo/Kobo/Kobo eReader.conf` (since 2026-11-02; a backup of the
+previous file is on jarvis in `~/Backups/kobo/`), so Wi-Fi stays up while the
+Kobo is awake. It still sleeps after `[PowerOptions] AutoSleepMinutes=60` of
+inactivity. Injected taps probably reset that timer (not yet verified). Keep it on the charger.
