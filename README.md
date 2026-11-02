@@ -1,0 +1,95 @@
+# kobo-touch
+
+See and drive a Kobo e-reader's screen from your computer over SSH: take
+screenshots, then tap, swipe and long-press anywhere, as if your finger were
+on the glass.
+
+```sh
+./kobo-touch screen now.png                       # what the Kobo shows right now
+./kobo-touch tap 702 1819 --shot after.png        # tap "My Notebooks", screenshot the result
+./kobo-touch swipe 1150 1000 250 1000             # turn the page in a book or notebook
+./kobo-touch hold 600 900 1200                    # long-press (context menus, selection)
+```
+
+It needs no firmware patch and no plugin. A 10 KB helper (`kobo-input`) writes
+standard Linux input events into the touchscreen device, and Nickel, Kobo's
+reading app, handles them exactly like real touches. Screenshots come straight
+from the framebuffer.
+
+## What it's good for
+
+- **Remote control:** flip pages, open books and notebooks, or change settings
+  while the Kobo sits across the room or on a stand.
+- **Automation and scripts:** repeatable sequences, such as "open notebook X,
+  go to the last page, screenshot it", or batch page captures.
+- **Testing Kobo mods:** drive the UI while developing NickelHook plugins, with
+  a screenshot after every step as evidence (it was built while developing
+  [kobo-screen](https://github.com/MRoiban/kobo-screen)).
+- **AI agents:** a simple see–act loop (screenshot, decide, tap) that lets an
+  assistant operate the device for you.
+- **Accessibility:** operate the device from a keyboard or a bigger screen.
+
+## Setup
+
+1. **Enable SSH on the Kobo.** Stock firmware includes OpenSSH. On the Kobo
+   drive, rename `.kobo/ssh-disabled` to `.kobo/ssh-enabled`, then reboot.
+   The first `ssh root@<kobo-ip>` asks you to set a root password. Add your
+   key to `/root/.ssh/authorized_keys` and an entry to `~/.ssh/config`:
+   ```
+   Host kobo
+     HostName 192.168.1.50
+     User root
+     IdentityFile ~/.ssh/kobo_ed25519
+   ```
+   Stock sshd forces every login into a shell reading stdin; `kobo-touch` sends
+   its commands that way. `scp` doesn't work, so files are copied with
+   `scripts/push-over-ssh.sh`, base64-encoded and checksum-verified.
+2. **Build and install the helper:**
+   ```sh
+   docker run --rm -v "$PWD:/w" -w /w ghcr.io/pgaskin/nickeltc:1 make -C kobo-input
+   ./kobo-touch install        # -> /mnt/onboard/.adds/kobo-ui/kobo-input
+   ./kobo-touch info           # touch device name and axis ranges
+   ```
+3. **Check the calibration.** Touch panels are often rotated relative to the
+   screen. The defaults fit the **Kobo Elipsa 2E** (`KI_SWAP=1 KI_FLIPX=1`:
+   touch X runs along the screen's Y axis, flipped). For another model, run
+   `./kobo-touch record 20`, tap the top-left corner and then the bottom-right
+   corner, and set `KI_SWAP`, `KI_FLIPX`, `KI_FLIPY`, `KI_W` and `KI_H` to match.
+
+## Faster screenshots and widget names (optional)
+
+If the [kobo-screen](https://github.com/MRoiban/kobo-screen) plugin is
+installed with `debug=true`, set `KOBO_HOST=<kobo-ip>` and put its token in
+`~/.config/kobo-screen/token`. Screenshots then take about 0.3 s instead of
+about 3 s, and `./kobo-touch tree` lists Nickel's on-screen widgets with exact
+positions (for example `MainNavButton#notebooksButton [562,1767 280x105]`), so
+you can tap buttons by geometry instead of guessing from pixels.
+
+## Commands
+
+| Command | |
+|---|---|
+| `screen [out.png]` | Screenshot (8-bit grayscale PNG) |
+| `tap X Y` | Tap at screen pixels (portrait) |
+| `hold X Y [MS]` | Long-press, 800 ms by default |
+| `swipe X1 Y1 X2 Y2 [MS]` | Swipe, 300 ms by default |
+| `info` | Touch device and axis ranges |
+| `record [SECONDS]` | Print real touches, for calibration |
+| `install` | Copy the helper to the Kobo |
+| `tree` | Widget tree (needs the kobo-screen plugin) |
+
+Add `--shot FILE` to any touch command to take a screenshot 1.2 s afterwards.
+
+## Safety
+
+`kobo-touch` only writes touch events to the touchscreen device
+(`/dev/input/event2` by default; `KI_DEV` overrides it). It changes no firmware,
+kernel settings, or storage, apart from copying the helper once. The real risk is
+tapping the wrong thing, so:
+
+- Take a screenshot before acting, and after.
+- Don't script taps through factory reset, sign-out, "Connect" (USB drive),
+  storage settings, or delete dialogs without a human confirming.
+- Never inject the power key.
+
+Tested on a Kobo Elipsa 2E (firmware 4.38.23852).

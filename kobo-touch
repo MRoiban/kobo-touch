@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""kobo-touch: see and drive a Kobo e-reader's screen from your computer over SSH.
+
+    kobo-touch screen [out.png]           screenshot (framebuffer, or the kobo-screen plugin if set up)
+    kobo-touch tap X Y                    tap at screen pixels (portrait, e.g. 1404x1872)
+    kobo-touch hold X Y [MS]              long-press (default 800 ms)
+    kobo-touch swipe X1 Y1 X2 Y2 [MS]     swipe (default 300 ms)
+    kobo-touch info                       touch device name and axis ranges
+    kobo-touch record [SECONDS]           print real touches, for calibration
+    kobo-touch install                    copy the kobo-input helper to the Kobo
+    kobo-touch tree                       Nickel's visible widget tree (kobo-screen plugin only)
+
+Options:  --shot FILE   after tap/hold/swipe, wait 1.2 s and save a screenshot
+
+Environment:
+    KOBO_SSH     ssh destination (default "kobo", e.g. from ~/.ssh/config)
+    KOBO_HOST    IP for the kobo-screen plugin (optional; faster screenshots)
+    KI_SWAP / KI_FLIPX / KI_FLIPY / KI_W / KI_H
+                 touch-to-screen mapping (defaults fit the Kobo Elipsa 2E)
+"""
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+import zlib
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SSH = os.environ.get("KOBO_SSH", "kobo")
+HOST = os.environ.get("KOBO_HOST")
+PLUGIN_PORT = 47820
+TOKEN_FILE = os.path.expanduser("~/.config/kobo-screen/token")
+REMOTE = "/mnt/onboard/.adds/kobo-ui/kobo-input"
+MAPPING = {"KI_SWAP": "1", "KI_FLIPX": "1", "KI_FLIPY": "0", "KI_W": "1404", "KI_H": "1872"}
+
+
+def ssh(script, binary=False, timeout=60):
+    """Stock Kobo sshd forces logins into a shell reading stdin, so send scripts there."""
+    result = subprocess.run(["ssh", "-o", "BatchMode=yes", SSH, "sh", "-s"], input=script.encode(),
+                            capture_output=True, timeout=timeout)
+    if result.returncode:
+        raise SystemExit(result.stderr.decode(errors="replace").strip() or "ssh failed")
+    return result.stdout if binary else result.stdout.decode(errors="replace")
+
+
+def mapping_env():
+    return " ".join(f"{k}={os.environ.get(k, v)}" for k, v in MAPPING.items())
+
+
+# ---------- screenshots ----------
+
+def png_gray(width, height, rows):
+    raw = b"".join(b"\x00" + r for r in rows)
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def framebuffer_png():
+    meta = ssh("cat /sys/class/graphics/fb0/virtual_size /sys/class/graphics/fb0/stride "
+               "/sys/class/graphics/fb0/bits_per_pixel").split()
+    width, height = (int(v) for v in meta[0].split(","))
+    stride, bpp = int(meta[1]), int(meta[2])
+    data = zlib.decompress(ssh("cat /dev/fb0 | gzip -1", binary=True), 31)
+    if bpp not in (8, 16, 32):
+        raise SystemExit(f"unsupported framebuffer depth {bpp}")
+    rows = []
+    for y in range(height):
+        row = data[y * stride: y * stride + width * bpp // 8]
+        if bpp == 32:
+            rows.append(row[1::4])            # green channel; Kobo panels are grayscale
+        elif bpp == 8:
+            rows.append(row)
+        else:
+            rows.append(bytes((((row[i + 1] << 8 | row[i]) >> 5 & 0x3f) * 255 // 63) for i in range(0, len(row), 2)))
+    return png_gray(width, height, rows)
+
+
+def plugin_request(command):
+    token = open(TOKEN_FILE).read().strip()
+    with socket.create_connection((HOST, PLUGIN_PORT), timeout=10) as s:
+        s.sendall(f"KSCR/1 {command} {token}\n".encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                raise OSError("closed")
+            buf += chunk
+        header, buf = buf.split(b"\n", 1)
+        parts = header.decode().split()
+        status, length = int(parts[1]), int(parts[3])
+        while len(buf) < length:
+            chunk = s.recv(1 << 20)
+            if not chunk:
+                break
+            buf += chunk
+        if status != 200:
+            raise OSError(f"{status} {buf[:length].decode(errors='replace').strip()}")
+        return buf[:length]
+
+
+def screenshot(path):
+    data = None
+    if HOST and os.path.exists(TOKEN_FILE):
+        try:
+            data = plugin_request("SCREEN")
+        except OSError:
+            data = None
+    if data is None:
+        data = framebuffer_png()
+    with open(path, "wb") as f:
+        f.write(data)
+    print(path)
+
+
+# ---------- touch ----------
+
+def touch(action, numbers):
+    w, h = int(os.environ.get("KI_W", MAPPING["KI_W"])), int(os.environ.get("KI_H", MAPPING["KI_H"]))
+    x, y = int(numbers[0]), int(numbers[1])
+    if not (0 <= x < w and 0 <= y < h):
+        raise SystemExit(f"({x},{y}) is outside the {w}x{h} screen")
+    ssh(f"{mapping_env()} {REMOTE} {action} {' '.join(str(int(n)) for n in numbers)}\n")
+
+
+def install():
+    binary = os.path.join(HERE, "kobo-input", "kobo-input")
+    if not os.path.exists(binary):
+        raise SystemExit("build it first: docker run --rm -v \"$PWD:/w\" -w /w ghcr.io/pgaskin/nickeltc:1 make -C kobo-input")
+    ssh(f"mkdir -p {os.path.dirname(REMOTE)}")
+    subprocess.run([os.path.join(HERE, "scripts", "push-over-ssh.sh"), binary, REMOTE, SSH], check=True)
+
+
+def main():
+    argv = sys.argv[1:]
+    shot = None
+    if "--shot" in argv:
+        i = argv.index("--shot")
+        shot = argv[i + 1]
+        del argv[i:i + 2]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "screen":
+        screenshot(rest[0] if rest else "kobo-screen.png")
+    elif cmd == "tap" and len(rest) == 2:
+        touch("tap", rest)
+    elif cmd == "hold" and len(rest) in (2, 3):
+        touch("hold", rest + ([] if len(rest) == 3 else ["800"]))
+    elif cmd == "swipe" and len(rest) in (4, 5):
+        touch("swipe", rest + ([] if len(rest) == 5 else ["300"]))
+    elif cmd == "info":
+        print(ssh(f"{REMOTE} info").strip())
+    elif cmd == "record":
+        seconds = int(rest[0]) if rest else 20
+        print(f"recording real touches for {seconds}s…", file=sys.stderr)
+        print(ssh(f"{REMOTE} record {seconds}", timeout=seconds + 20).strip())
+    elif cmd == "install":
+        install()
+    elif cmd == "tree":
+        if not (HOST and os.path.exists(TOKEN_FILE)):
+            raise SystemExit("tree needs the kobo-screen plugin: set KOBO_HOST and ~/.config/kobo-screen/token")
+        sys.stdout.write(plugin_request("TREE").decode(errors="replace"))
+    else:
+        raise SystemExit(__doc__)
+    if shot and cmd in ("tap", "hold", "swipe"):
+        time.sleep(1.2)
+        screenshot(shot)
+
+
+if __name__ == "__main__":
+    main()
