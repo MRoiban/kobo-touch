@@ -76,9 +76,18 @@ you can tap buttons by geometry instead of guessing from pixels.
 | `info` | Touch device and axis ranges |
 | `record [SECONDS]` | Print real touches, for calibration |
 | `install` | Copy the helper to the Kobo |
+| `find` | Locate the Kobo on the LAN (kobo-screen discovery, then an SSH sweep) |
 | `tree` | Widget tree (needs the kobo-screen plugin) |
 
 Add `--shot FILE` to any touch command to take a screenshot 1.2 s afterwards.
+
+## For AI agents
+
+`AGENTS.md` (also loaded through `CLAUDE.md`) contains a complete loop for
+developing on the device with no human in the loop: reach it, back up,
+build, deploy, reboot and wait, verify the plugin loaded, drive the UI and check
+it, then a storage health check. It also lists the few cases that need a person
+(a sleeping Kobo, a crash loop, anything physical or destructive).
 
 ## Safety
 

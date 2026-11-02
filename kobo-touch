@@ -8,6 +8,7 @@
     kobo-touch info                       touch device name and axis ranges
     kobo-touch record [SECONDS]           print real touches, for calibration
     kobo-touch install                    copy the kobo-input helper to the Kobo
+    kobo-touch find                       locate the Kobo on the LAN (kobo-screen discovery, then an SSH sweep)
     kobo-touch tree                       Nickel's visible widget tree (kobo-screen plugin only)
 
 Options:  --shot FILE   after tap/hold/swipe, wait 1.2 s and save a screenshot
@@ -133,6 +134,46 @@ def install():
     subprocess.run([os.path.join(HERE, "scripts", "push-over-ssh.sh"), binary, REMOTE, SSH], check=True)
 
 
+def find():
+    """Print the Kobo's IP: kobo-screen's UDP discovery first, then an SSH banner sweep."""
+    import ipaddress
+    found = []
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.settimeout(0.4)
+    for _ in range(3):
+        s.sendto(b"KSCR/1 DISCOVER\n", ("255.255.255.255", 47821))
+        try:
+            while True:
+                data, (ip, _port) = s.recvfrom(512)
+                if data.startswith(b"KSCR/1 HERE") and ip not in found:
+                    found.append(ip)
+        except socket.timeout:
+            pass
+    if found:
+        print("\n".join(found))
+        return
+    # Fallback: OpenSSH 8.9 on port 22 (the Kobo's stock sshd) on local /24-/22 networks.
+    out = subprocess.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True).stdout
+    nets = [ipaddress.ip_interface(l.split()[3]).network for l in out.splitlines()
+            if " lo " not in l and "docker" not in l and "br-" not in l]
+    from concurrent.futures import ThreadPoolExecutor
+    def probe(ip):
+        try:
+            with socket.create_connection((str(ip), 22), timeout=0.4) as c:
+                c.settimeout(1.5)
+                if c.recv(64).startswith(b"SSH-2.0-OpenSSH_8.9"):
+                    return str(ip)
+        except OSError:
+            return None
+    hosts = [h for n in nets if n.prefixlen >= 22 for h in n.hosts()]
+    with ThreadPoolExecutor(64) as pool:
+        hits = [h for h in pool.map(probe, hosts) if h]
+    if not hits:
+        raise SystemExit("no Kobo found (asleep, Wi-Fi off, or SSH disabled?)")
+    print("\n".join(hits))
+
+
 def main():
     argv = sys.argv[1:]
     shot = None
@@ -160,6 +201,8 @@ def main():
         print(ssh(f"{REMOTE} record {seconds}", timeout=seconds + 20).strip())
     elif cmd == "install":
         install()
+    elif cmd == "find":
+        find()
     elif cmd == "tree":
         if not (HOST and os.path.exists(TOKEN_FILE)):
             raise SystemExit("tree needs the kobo-screen plugin: set KOBO_HOST and ~/.config/kobo-screen/token")
