@@ -44,15 +44,22 @@ from the framebuffer.
    Stock sshd forces every login into a shell reading stdin; `kobo-touch` sends
    its commands that way. `scp` doesn't work, so files are copied with
    `scripts/push-over-ssh.sh`, base64-encoded and checksum-verified.
-2. **Install the command and the helper:**
+2. **Install the command and the helper.** One line installs the command on
+   your computer (it clones this repository into `~/.local/share/kobo-touch`
+   and writes nothing on the Kobo):
    ```sh
-   ./install.sh --device
+   curl -fsSL https://raw.githubusercontent.com/MRoiban/kobo-touch/main/install.sh | bash
+   ```
+   Then, or from your own checkout, copy the helper to the Kobo:
+   ```sh
+   ~/.local/share/kobo-touch/install.sh --device     # or ./install.sh --device
    ```
    This links `kobo-touch` into `~/.local/bin` and copies the small touch
    helper to the Kobo (`/mnt/onboard/.adds/kobo-ui/kobo-input`), then prints
    the touch device it found. Without `--device` it only makes the link.
    A release archive includes the helper already built; in a git checkout
-   the script builds it with Docker
+   the script downloads it from the latest release and checks its SHA-256,
+   or builds it with Docker
    (`docker run --rm -v "$PWD:/w" -w /w ghcr.io/pgaskin/nickeltc:1 make -C kobo-input`).
    `./install.sh --uninstall` removes the link.
 3. **Check the calibration.** Touch panels are often rotated relative to the
@@ -138,3 +145,10 @@ Text is drawn with the Hershey fonts (`kobo_ink/fonts/*.jhf`), digitised by
 Dr. A. V. Hershey at the U.S. National Bureau of Standards and distributed in
 this format by James Hurt (Cognition, Inc.). They may be used freely provided
 this acknowledgement is kept.
+
+## License
+
+This project does not yet have a license. All rights reserved: public
+visibility does not grant permission to redistribute or reuse the source.
+The Hershey font data in `kobo_ink/fonts`
+is covered by its own terms in `kobo_ink/fonts/README`.
