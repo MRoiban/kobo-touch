@@ -1,0 +1,10 @@
+Hershey fonts in James Hurt's .jhf format (one glyph per record, ASCII 32-126).
+
+Acknowledgements, which must stay with the font data:
+- The Hershey Fonts were originally created by Dr. A. V. Hershey while working
+  at the U. S. National Bureau of Standards.
+- The format of the font data in this distribution was originally created by
+  James Hurt, Cognition, Inc., 900 Technology Park Drive, Billerica, MA 01821.
+
+The data may be used by anyone for any purpose, and converted to any format
+except the one distributed by the U.S. NTIS.

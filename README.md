@@ -44,17 +44,45 @@ from the framebuffer.
    Stock sshd forces every login into a shell reading stdin; `kobo-touch` sends
    its commands that way. `scp` doesn't work, so files are copied with
    `scripts/push-over-ssh.sh`, base64-encoded and checksum-verified.
-2. **Build and install the helper:**
+2. **Install the command and the helper:**
    ```sh
-   docker run --rm -v "$PWD:/w" -w /w ghcr.io/pgaskin/nickeltc:1 make -C kobo-input
-   ./kobo-touch install        # -> /mnt/onboard/.adds/kobo-ui/kobo-input
-   ./kobo-touch info           # touch device name and axis ranges
+   ./install.sh --device
    ```
+   This links `kobo-touch` into `~/.local/bin` and copies the small touch
+   helper to the Kobo (`/mnt/onboard/.adds/kobo-ui/kobo-input`), then prints
+   the touch device it found. Without `--device` it only makes the link.
+   A release archive includes the helper already built; in a git checkout
+   the script builds it with Docker
+   (`docker run --rm -v "$PWD:/w" -w /w ghcr.io/pgaskin/nickeltc:1 make -C kobo-input`).
+   `./install.sh --uninstall` removes the link.
 3. **Check the calibration.** Touch panels are often rotated relative to the
    screen. The defaults fit the **Kobo Elipsa 2E** (`KI_SWAP=1 KI_FLIPX=1`:
-   touch X runs along the screen's Y axis, flipped). For another model, run
+   touch X runs along the screen's Y axis, flipped), and follow it when it is
+   held the other way up (framebuffer `rotate=3`). For another model, run
    `./kobo-touch record 20`, tap the top-left corner and then the bottom-right
    corner, and set `KI_SWAP`, `KI_FLIPX`, `KI_FLIPY`, `KI_W` and `KI_H` to match.
+
+## Drawing on notebook pages (`kobo-touch ink`)
+
+With the [KoboNotebookPlus](https://github.com/MRoiban/KoboNotebookPlus) plugin
+installed (a build with agent bridge protocol 2), `kobo-touch ink` puts real ink on the notebook page that is open:
+SVG drawings, single-stroke text, or raw polylines, drawn with the Kobo's own
+pens. It can also select the eraser and the lasso and use them.
+
+```sh
+./kobo-touch ink look page.png                          # the page and its state, as JSON
+./kobo-touch ink draw examples/mountain-lake.svg        # preview only: nothing is drawn yet
+./kobo-touch ink draw examples/mountain-lake.svg --commit
+./kobo-touch ink write "Remember the milk" --at 120,300 --height 6mm --font script --commit
+./kobo-touch ink undo --last                            # removes the last drawing
+./kobo-touch ink page next                              # turn the page (or: prev, a page number)
+./kobo-touch ink layer add                              # new layer on top, made active
+./kobo-touch notebook background photo.jpg              # a full-resolution picture behind the page
+```
+
+Every command prints JSON, previews by default, and can be undone.
+[`docs/INK.md`](docs/INK.md) is the full guide, written for AI agents.
+`python3 tests/test_ink.py` runs the offline tests.
 
 ## Faster screenshots and widget names (optional)
 
@@ -78,6 +106,7 @@ you can tap buttons by geometry instead of guessing from pixels.
 | `install` | Copy the helper to the Kobo |
 | `find` | Locate the Kobo on the LAN (kobo-screen discovery, then an SSH sweep) |
 | `tree` | Widget tree (needs the kobo-screen plugin) |
+| `ink …` | Draw and write on the open notebook page ([docs/INK.md](docs/INK.md)) |
 
 Add `--shot FILE` to any touch command to take a screenshot 1.2 s afterwards.
 
@@ -102,3 +131,10 @@ tapping the wrong thing, so:
 - Never inject the power key.
 
 Tested on a Kobo Elipsa 2E (firmware 4.38.23852).
+
+## Credits
+
+Text is drawn with the Hershey fonts (`kobo_ink/fonts/*.jhf`), digitised by
+Dr. A. V. Hershey at the U.S. National Bureau of Standards and distributed in
+this format by James Hurt (Cognition, Inc.). They may be used freely provided
+this acknowledgement is kept.
