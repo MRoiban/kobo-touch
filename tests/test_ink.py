@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Offline tests for kobo_ink (no Kobo needed): python3 tests/test_ink.py"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, ROOT)
+
+from kobo_ink import bridge, cli, font, geometry, render, svg  # noqa: E402
+
+PAGE = (4, 4, 1399, 1867)
+
+
+def convert(source, target=(100, 100, 800, 800), **options):
+    return svg.to_strokes(svg.parse(source), target, PAGE, **options)
+
+
+class GeometryTests(unittest.TestCase):
+    def test_resample_keeps_ends_and_spacing(self):
+        points = geometry.resample([(0, 0), (30, 0)], 3)
+        self.assertEqual(points[0], (0, 0))
+        self.assertEqual(points[-1], (30, 0))
+        self.assertTrue(all(b[0] - a[0] <= 3.0001 for a, b in zip(points, points[1:])))
+
+    def test_clip_splits_a_line_that_leaves_and_returns(self):
+        pieces = geometry.clip_to_rect([(5, 5), (5, -10), (15, -10), (15, 5)], (0, 0, 20, 20))
+        self.assertEqual(len(pieces), 2)
+        for piece in pieces:
+            self.assertTrue(all(0 <= x <= 20 and 0 <= y <= 20 for x, y in piece))
+
+    def test_clip_drops_a_line_outside(self):
+        self.assertEqual(geometry.clip_to_rect([(-5, -5), (-1, -9)], (0, 0, 20, 20)), [])
+
+    def test_region_contains_and_hole(self):
+        outer = [(0, 0), (10, 0), (10, 10), (0, 10)]
+        hole = [(3, 3), (7, 3), (7, 7), (3, 7)]
+        self.assertTrue(geometry.Region([outer]).contains(5, 5))
+        self.assertFalse(geometry.Region([outer, hole], evenodd=True).contains(5, 5))
+        self.assertTrue(geometry.Region([outer, hole], evenodd=True).contains(1, 1))
+
+    def test_hatch_stays_inside(self):
+        region = geometry.Region([[(0, 0), (100, 0), (100, 60), (0, 60)]])
+        lines = region.hatch(8, 45)
+        self.assertGreater(len(lines), 0)
+        for line in lines:
+            for x, y in line:
+                self.assertTrue(-0.01 <= x <= 100.01 and -0.01 <= y <= 60.01)
+
+    def test_arc_ends_exactly(self):
+        points = geometry.arc((0, 0), 10, 10, 0, False, True, (20, 0))
+        self.assertEqual(points[-1], (20, 0))
+
+
+class SvgTests(unittest.TestCase):
+    def test_path_commands(self):
+        subpaths = svg.parse_path("M10 10 h20 v20 H10 Z m50 0 l10 10 q5 -5 10 0 t10 0 c1 1 2 2 3 3 s4 4 5 5 a5 5 0 0 1 10 0")
+        self.assertEqual(len(subpaths), 2)
+        self.assertTrue(subpaths[0][1])
+        self.assertEqual(subpaths[0][0][0], (10.0, 10.0))
+
+    def test_malformed_path_does_not_hang(self):
+        self.assertIsInstance(svg.parse_path("M0 0 L10 10 Z 5 5 5 L"), list)
+
+    def test_fit_preserves_aspect_and_stays_in_box(self):
+        inks, stats = convert('<svg viewBox="0 0 200 100" xmlns="http://www.w3.org/2000/svg">'
+                              '<rect x="0" y="0" width="200" height="100" fill="none" stroke="black"/></svg>')
+        box = geometry.bbox([p for ink in inks for p in ink.points])
+        self.assertAlmostEqual(stats["scale"], 4.0)
+        self.assertGreaterEqual(box[0], 100)
+        self.assertLessEqual(box[2], 900)
+        self.assertAlmostEqual((box[2] - box[0]) / (box[3] - box[1]), 2.0, delta=0.02)
+
+    def test_white_fill_hides_earlier_lines(self):
+        source = ('<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">'
+                  '<line x1="0" y1="50" x2="100" y2="50" stroke="black"/>'
+                  '<rect x="40" y="40" width="20" height="20" fill="white" stroke="none"/></svg>')
+        hidden, _ = convert(source)
+        shown, _ = convert(source, occlude=False)
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(len(hidden), 2)
+        for ink in hidden:
+            for x, y in ink.points:
+                self.assertFalse(420 < x < 580 and 420 < y < 580)
+
+    def test_darker_fill_hatches_denser(self):
+        def count(fill):
+            inks, _ = convert(f'<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">'
+                              f'<rect x="10" y="10" width="80" height="80" fill="{fill}" stroke="none"/></svg>')
+            return sum(geometry.length(i.points) for i in inks)
+        self.assertGreater(count("#444"), count("#aaa"))
+        self.assertGreater(count("#aaa"), count("#eee") if count("#eee") else 0)
+
+    def test_fill_none_option_and_background(self):
+        source = ('<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">'
+                  '<rect width="100" height="100" fill="white"/>'
+                  '<circle cx="50" cy="50" r="30" fill="gray"/></svg>')
+        inks, stats = convert(source, fill="none")
+        self.assertEqual(inks, [])
+        inks, stats = convert(source)
+        self.assertEqual(stats["hidden_background"], 1)
+        self.assertGreater(len(inks), 1)
+
+    def test_nothing_leaves_the_viewbox_or_page(self):
+        inks, _ = svg.to_strokes(
+            svg.parse('<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">'
+                      '<circle cx="0" cy="0" r="80" fill="none" stroke="black"/></svg>'),
+            (1000, 1500, 600, 600), PAGE)
+        self.assertTrue(inks)
+        for ink in inks:
+            for x, y in ink.points:
+                self.assertTrue(1000 <= x <= PAGE[2] and 1500 <= y <= PAGE[3])
+
+    def test_transforms_use_and_style(self):
+        source = ('<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">'
+                  '<style>.thin { stroke: black; fill: none; stroke-width: 2 }</style>'
+                  '<defs><line id="l" x1="0" y1="0" x2="10" y2="0" class="thin"/></defs>'
+                  '<g transform="translate(50 50) rotate(90)"><use href="#l"/></g></svg>')
+        inks, _ = convert(source)
+        self.assertEqual(len(inks), 1)
+        (x0, y0), (x1, y1) = inks[0].points[0], inks[0].points[-1]
+        self.assertEqual((x0, y0), (500, 500))
+        self.assertEqual((x1, y1), (500, 580))
+        self.assertAlmostEqual(inks[0].width, 16.0)
+
+    def test_text_becomes_strokes(self):
+        inks, _ = convert('<svg viewBox="0 0 200 100" xmlns="http://www.w3.org/2000/svg">'
+                          '<text x="100" y="50" text-anchor="middle" font-size="20">Hi</text></svg>')
+        self.assertGreaterEqual(len(inks), 3)
+        self.assertTrue(all(ink.kind == "text" for ink in inks))
+
+    def test_colors(self):
+        self.assertEqual(svg.luminance("none"), None)
+        self.assertAlmostEqual(svg.luminance("#fff"), 1.0)
+        self.assertAlmostEqual(svg.luminance("rgb(0,0,0)"), 0.0)
+        self.assertEqual(svg.luminance("rgba(0,0,0,0)"), None)
+
+
+class FontTests(unittest.TestCase):
+    def test_every_font_loads_printable_ascii(self):
+        for name in font.FONTS:
+            self.assertGreaterEqual(len(font.load(name)), 95, name)
+
+    def test_wrap_and_height(self):
+        lines, box = font.layout("one two three four five six", 100, 200, 40, width=300)
+        self.assertGreater(box[3] - box[1], 80)
+        self.assertLessEqual(box[2], 100 + 300 + 1)
+        tops = [min(p[1] for p in line) for line in lines]
+        self.assertGreaterEqual(min(tops), 200 - 1)
+
+    def test_measure_scales(self):
+        self.assertAlmostEqual(font.measure("abc", 40), 2 * font.measure("abc", 20))
+
+
+class RenderTests(unittest.TestCase):
+    def test_png_round_trip_and_difference(self):
+        canvas = render.Canvas(64, 48)
+        canvas.polyline([(5, 5), (50, 40)], 3, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "a.png")
+            canvas.save(path)
+            loaded = render.load(path)
+        self.assertEqual(bytes(loaded.pixels), bytes(canvas.pixels))
+        self.assertEqual(render.difference(canvas, loaded), 0.0)
+        self.assertGreater(render.difference(canvas, render.Canvas(64, 48)), 0.0)
+        self.assertGreater(canvas.ink_fraction((0, 0, 64, 48)), 0.0)
+
+
+class BridgeEncodingTests(unittest.TestCase):
+    def test_strokes_are_one_per_line_and_valid_json(self):
+        request = {"op": "strokes", "tool": 4, "strokes": [[1, 2, 3, 4], [5, 6, 7, 8]]}
+        text = bridge._encode(request)
+        self.assertEqual(json.loads(text), request)
+        self.assertEqual(text.count("\n"), 3)
+
+
+class CliTests(unittest.TestCase):
+    def run_cli(self, *args, stdin=None):
+        result = subprocess.run([sys.executable, os.path.join(ROOT, "kobo-touch"), "ink", *args],
+                                input=stdin, capture_output=True, text=True)
+        return result.returncode, json.loads(result.stdout)
+
+    def test_offline_draw_previews_without_committing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = os.path.join(directory, "p.png")
+            code, result = self.run_cli("draw", os.path.join(ROOT, "examples", "mountain-lake.svg"),
+                                        "--offline", "--preview", out)
+            self.assertEqual(code, 0)
+            self.assertFalse(result["committed"])
+            self.assertTrue(result["inside_page"])
+            self.assertGreater(result["strokes"], 100)
+            width, height, _ = render.read_png(out)
+            self.assertEqual((width, height), (1404, 1872))
+
+    def test_offline_write_reports_next_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code, result = self.run_cli("write", "Hello\\nworld", "--at", "100,300", "--height", "5mm",
+                                        "--offline", "--preview", os.path.join(directory, "w.png"))
+        self.assertEqual(code, 0)
+        self.assertGreater(result["next_line_y"], 300)
+
+    def test_commit_is_refused_offline_and_bad_options_are_usage_errors(self):
+        code, result = self.run_cli("write", "x", "--offline", "--commit")
+        self.assertEqual(code, 2)
+        self.assertEqual(result["error"], "usage")
+        code, result = self.run_cli("draw", "a.svg", "--bogus")
+        self.assertEqual((code, result["error"]), (2, "usage"))
+        code, result = self.run_cli("tool", "crayon")
+        self.assertEqual((code, result["error"]), (2, "usage"))
+
+    def test_strokes_clip_to_page(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code, result = self.run_cli("strokes", "-", "--offline", "--preview", os.path.join(directory, "s.png"),
+                                        stdin="[[[-50,100],[300,100]],[[5000,5000],[6000,6000]]]")
+        self.assertEqual(code, 0)
+        self.assertEqual(result["strokes"], 1)
+        self.assertTrue(result["inside_page"])
+
+    def test_units_and_size_buckets(self):
+        self.assertAlmostEqual(cli.length("25.4mm"), 227.0)
+        self.assertAlmostEqual(cli.length("1in"), 227.0)
+        self.assertEqual(cli.length("12"), 12.0)
+        self.assertEqual([cli.size_bucket(w) for w in (0.5, 2.1, 3.0, 4.4, 9.0)], [0, 1, 2, 3, 4])
+
+    def test_group_jobs_merges_by_size(self):
+        inks = [svg.Ink([(0, 0), (1, 1)], w, 0.0, "line") for w in (1, 3, 1, 3)]
+        jobs = cli.group_jobs(inks, "ballpoint", "auto", None)
+        self.assertEqual([(j[0]["size_index"], len(j[1])) for j in jobs], [(0, 2), (2, 2)])
+
+class FakeBridge:
+    """Stands in for the Kobo: counts strokes, and can lose some on purpose."""
+
+    def __init__(self, lose=0, idle_after=0):
+        self.ink = 0
+        self.lose = lose
+        self.busy_polls = idle_after
+        self.requests = []
+
+    def status(self):
+        idle = self.busy_polls <= 0
+        self.busy_polls -= 1
+        return {"notebook": True, "page": dict(cli.DEFAULT_PAGE), "ink_strokes": self.ink, "engine_idle": idle,
+                "can": {"ink_count": True}, "active_tool": 4, "pen": {"tool": 4, "size_index": 1, "color_index": 0}}
+
+    def call(self, request, timeout=30.0):
+        self.requests.append(request)
+        if request["op"] == "strokes":
+            before = self.ink
+            lost = min(self.lose, len(request["strokes"]))
+            self.lose -= lost
+            self.ink += len(request["strokes"]) - lost
+            return {"ok": True, "strokes_sent": len(request["strokes"]), "ink_before": before,
+                    "ink_counts": [self.ink], "status": self.status()}
+        return {"ok": True, "status": self.status()}
+
+
+class CountedSendTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = (bridge.call, bridge.status)
+
+    def tearDown(self):
+        bridge.call, bridge.status = self.saved
+
+    def install(self, fake):
+        bridge.call, bridge.status = fake.call, fake.status
+        return fake
+
+    def test_count_confirms_every_stroke_without_a_screenshot(self):
+        fake = self.install(FakeBridge())
+        session = cli.Session(screenshot=lambda path: self.fail("no screenshot is needed"))
+        strokes = [[(10 + i, 10), (40 + i, 10)] for i in range(950)]
+        progress = {"resent": 0}
+        done = cli.send_verified(session, 4, strokes, progress)
+        self.assertEqual((len(done), fake.ink, progress["resent"]), (950, 950, 0))
+        sent = [len(r["strokes"]) for r in fake.requests if r["op"] == "strokes"]
+        self.assertEqual(sent, [400, 400, 150])
+        self.assertTrue(all(r["count"] for r in fake.requests if r["op"] == "strokes"))
+
+    def test_short_count_without_a_screenshot_is_reported_not_hidden(self):
+        self.install(FakeBridge(lose=3))
+        session = cli.Session(screenshot=None)
+        with self.assertRaises(bridge.BridgeError) as caught:
+            cli.send_verified(session, 4, [[(10, 10 + i), (40, 10 + i)] for i in range(20)], {"resent": 0})
+        self.assertEqual(caught.exception.error, "strokes-dropped")
+
+    def test_wait_idle_polls_until_the_engine_settles(self):
+        fake = self.install(FakeBridge(idle_after=2))
+        saved_sleep, cli.time.sleep = cli.time.sleep, lambda seconds: None
+        try:
+            self.assertTrue(cli.wait_idle(timeout=5)["engine_idle"])
+        finally:
+            cli.time.sleep = saved_sleep
+        self.assertLess(fake.busy_polls, 0)
+
+    def test_page_must_be_the_known_size(self):
+        fake = self.install(FakeBridge())
+        fake_status = fake.status()
+        fake_status["page"] = {"x": 0, "y": 172, "w": 1404, "h": 1700}
+        bridge.status = lambda: fake_status
+        with self.assertRaises(bridge.BridgeError) as caught:
+            cli.Session(screenshot=None).page_rect()
+        self.assertEqual(caught.exception.error, "unexpected-page-size")
+
+    def test_background_uploads_a_picture_only_when_the_kobo_lacks_it(self):
+        fake = self.install(FakeBridge())
+        stored, uploads = set(), []
+
+        def call(request, timeout=30.0):
+            if request["op"] == "background":
+                if request.get("image"):
+                    stored.add(request["id"])
+                elif request["id"] not in stored:
+                    raise bridge.BridgeError("unknown-background", request["id"])
+                return {"ok": True, "previous": "None", "background": request["id"], "status": fake.status()}
+            return fake.call(request, timeout)
+
+        saved_upload, saved_sleep = bridge.upload, cli.time.sleep
+        bridge.call, bridge.upload = call, lambda path, name: uploads.append(name)
+        cli.time.sleep = lambda seconds: None
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                picture = os.path.join(directory, "p.png")
+                with open(picture, "wb") as handle:
+                    handle.write(b"\x89PNG fake picture bytes")
+                first = cli.cmd_background(cli.Session(screenshot=None), [picture])
+                second = cli.cmd_background(cli.Session(screenshot=None), [picture])
+                other_fit = cli.cmd_background(cli.Session(screenshot=None), [picture, "--fit", "cover"])
+        finally:
+            bridge.upload, cli.time.sleep = saved_upload, saved_sleep
+        self.assertRegex(first["background"], r"^Agent_[0-9a-f]{12}$")
+        self.assertEqual((first["uploaded"], second["uploaded"], other_fit["uploaded"]), (True, False, True))
+        self.assertEqual(first["background"], second["background"])
+        self.assertNotEqual(first["background"], other_fit["background"])
+        self.assertEqual(len(uploads), 2)
+        self.assertEqual(first["undo"], "kobo-touch notebook background None")
+
+    def test_default_box_is_the_safe_box_and_time_grows_with_page_load(self):
+        session = cli.Session(screenshot=None, offline=True)
+        self.assertEqual(cli.default_box(session, cli.Options([], (), ("--box", "--margin"))), cli.SAFE_BOX)
+        self.assertEqual(cli.default_box(session, cli.Options(["--margin", "100"], (), ("--box", "--margin")))[:2],
+                         (104, 104))
+        empty = cli.estimate_seconds(400, 6000, 0)
+        full = cli.estimate_seconds(400, 6000, 3800)
+        self.assertGreater(full, 3 * empty - 20)
+        self.assertGreater(full, empty)
+
+
+if __name__ == "__main__":
+    unittest.main()

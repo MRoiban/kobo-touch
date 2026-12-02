@@ -11,6 +11,29 @@
   deletes those files at boot and can end up factory-resetting. Copy over SSH
   instead (`scripts/push-over-ssh.sh`).
 
+## Drawing on notebook pages (`kobo-touch ink`)
+
+To put ink on the open notebook page (drawings, text, erasing, selecting), use
+`kobo-touch ink`, never taps or swipes: fingers do not draw. Read
+[`docs/INK.md`](docs/INK.md) first. The short version:
+
+1. `kobo-touch ink look page.png` and read the screenshot and the JSON.
+2. Run `ink draw FILE.svg` / `ink write "TEXT"` **without** `--commit`, and
+   look at the preview image it saves.
+3. Run the same command with `--commit`, and look at the result image.
+4. `kobo-touch ink undo --last` removes that drawing, if it is small (see the
+   guide: the notebook's undo does not reach back through a large drawing).
+
+Turn pages with `ink page next|prev|N` and manage layers with
+`ink layer list|add|select N`, not with swipes and menu taps. For photos,
+scans or shaded art, do not draw strokes: put the image behind the page with
+`kobo-touch notebook background IMAGE` (only on pages the owner asked for).
+
+Coordinates are screenshot pixels. The page is always 1404 × 1872; drawings
+go into the safe box 54,100,1296,1670 unless you pass `--box`. Draw only where the preview shows free
+space; never over the owner's notes unless asked. Ask before using an eraser
+on anything you did not draw, and before tapping **Delete** in a menu.
+
 ## Autonomous on-device development (kobo-touch)
 
 Agents can build, install, run and check changes on the Kobo **without a human**,
@@ -29,7 +52,10 @@ only in the cases listed under "Needs a human".
 - `kobo-touch` (T3 project `kobo-touch`, `/home/jarvis/.t3/projects/kobo-touch/kobo-touch`):
   `screen FILE`, `tap X Y`, `swipe X1 Y1 X2 Y2 [MS]`, `hold X Y [MS]`, `tree`,
   `find`, and `--shot FILE` after any touch. Screen pixels are portrait
-  1404×1872 on the Elipsa 2E.
+  1404×1872 on the Elipsa 2E. Taps follow the screen's rotation (it can be
+  held either way up), so screenshot pixels are always the right coordinates.
+  After a reboot or any navigation, take a screenshot before the next tap:
+  the screen may not be where you expect.
 - Faster screenshots and the widget tree need the kobo-screen plugin with
   `debug=true` and `export KOBO_HOST=$(kobo-touch find | head -1)`.
 

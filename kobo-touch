@@ -10,6 +10,8 @@
     kobo-touch install                    copy the kobo-input helper to the Kobo
     kobo-touch find                       locate the Kobo on the LAN (kobo-screen discovery, then an SSH sweep)
     kobo-touch tree                       Nickel's visible widget tree (kobo-screen plugin only)
+    kobo-touch ink ...                    draw and write on the open notebook page (kobo-touch ink --help)
+    kobo-touch notebook background IMG    put a picture behind the showing page; also: notebook page, notebook layer
 
 Options:  --shot FILE   after tap/hold/swipe, wait 1.2 s and save a screenshot
 
@@ -17,7 +19,8 @@ Environment:
     KOBO_SSH     ssh destination (default "kobo", e.g. from ~/.ssh/config)
     KOBO_HOST    IP for the kobo-screen plugin (optional; faster screenshots)
     KI_SWAP / KI_FLIPX / KI_FLIPY / KI_W / KI_H
-                 touch-to-screen mapping (defaults fit the Kobo Elipsa 2E)
+                 touch-to-screen mapping (defaults fit the Kobo Elipsa 2E and follow
+                 its screen rotation; setting KI_FLIPX or KI_FLIPY turns that off)
 """
 import os
 import socket
@@ -38,15 +41,31 @@ MAPPING = {"KI_SWAP": "1", "KI_FLIPX": "1", "KI_FLIPY": "0", "KI_W": "1404", "KI
 
 def ssh(script, binary=False, timeout=60):
     """Stock Kobo sshd forces logins into a shell reading stdin, so send scripts there."""
-    result = subprocess.run(["ssh", "-o", "BatchMode=yes", SSH, "sh", "-s"], input=script.encode(),
-                            capture_output=True, timeout=timeout)
+    # One shared connection: 0.03 s per command instead of 0.8 s (measured).
+    cache = os.path.expanduser("~/.cache/kobo-ink")
+    os.makedirs(cache, mode=0o700, exist_ok=True)
+    result = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ControlMaster=auto",
+                             "-o", f"ControlPath={cache}/ssh-%C", "-o", "ControlPersist=120", SSH, "sh", "-s"],
+                            input=script.encode(), capture_output=True, timeout=timeout)
     if result.returncode:
         raise SystemExit(result.stderr.decode(errors="replace").strip() or "ssh failed")
     return result.stdout if binary else result.stdout.decode(errors="replace")
 
 
 def mapping_env():
-    return " ".join(f"{k}={os.environ.get(k, v)}" for k, v in MAPPING.items())
+    """Shell text that sets the touch mapping for kobo-input.
+
+    The Elipsa 2E can be held either way up: the framebuffer reports rotate=1
+    or rotate=3, and the touch panel does not rotate with it. Unless the user
+    pinned the flips, read the rotation on the device and flip both axes for 3.
+    """
+    values = {k: os.environ.get(k, v) for k, v in MAPPING.items()}
+    if "KI_FLIPX" in os.environ or "KI_FLIPY" in os.environ:
+        return " ".join(f"{k}={v}" for k, v in values.items())
+    fx, fy = int(values["KI_FLIPX"]), int(values["KI_FLIPY"])
+    fixed = " ".join(f"{k}={v}" for k, v in values.items() if k not in ("KI_FLIPX", "KI_FLIPY"))
+    return (f'r=$(cat /sys/class/graphics/fb0/rotate 2>/dev/null); fx={fx}; fy={fy}; '
+            f'[ "$r" = 3 ] && {{ fx={1 - fx}; fy={1 - fy}; }}; {fixed} KI_FLIPX=$fx KI_FLIPY=$fy')
 
 
 # ---------- screenshots ----------
@@ -102,7 +121,7 @@ def plugin_request(command):
         return buf[:length]
 
 
-def screenshot(path):
+def screenshot(path, quiet=False):
     data = None
     if HOST and os.path.exists(TOKEN_FILE):
         try:
@@ -113,7 +132,8 @@ def screenshot(path):
         data = framebuffer_png()
     with open(path, "wb") as f:
         f.write(data)
-    print(path)
+    if not quiet:
+        print(path)
 
 
 # ---------- touch ----------
@@ -185,6 +205,20 @@ def main():
         print(__doc__)
         return
     cmd, rest = argv[0], argv[1:]
+    if cmd == "ink":
+        sys.path.insert(0, HERE)
+        from kobo_ink import cli
+        sys.exit(cli.run(rest, lambda path: screenshot(path, quiet=True)))
+    if cmd == "notebook":
+        # The open notebook as a whole: its pages, layers and page paper.
+        if not rest or rest[0] not in ("background", "page", "layer", "look", "status"):
+            raise SystemExit("usage: kobo-touch notebook background [IMAGE|ID|list] [--fit contain|cover|stretch]\n"
+                             "       kobo-touch notebook page [next|prev|N]\n"
+                             "       kobo-touch notebook layer [list|add|select N]\n"
+                             "       kobo-touch notebook look [OUT.png]")
+        sys.path.insert(0, HERE)
+        from kobo_ink import cli
+        sys.exit(cli.run(rest, lambda path: screenshot(path, quiet=True)))
     if cmd == "screen":
         screenshot(rest[0] if rest else "kobo-screen.png")
     elif cmd == "tap" and len(rest) == 2:
