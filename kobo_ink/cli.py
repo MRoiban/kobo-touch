@@ -20,6 +20,12 @@
                                            (keeps template; current page only unless --apply-to-new-pages)
     kobo-touch notebook background ID|list change the notebook template (this page + new pages)
                                            (also: notebook page, notebook layer)
+    kobo-touch notebook read strokes       every stroke: box + points (--detail N, --box, --out FILE)
+    kobo-touch notebook read text|jiix     the recognised text / structured content of the page
+    kobo-touch notebook page duplicate | move N | insert N | clear | delete   (clear/delete need --commit)
+    kobo-touch notebook save | close       write the file now / save and leave the notebook
+    kobo-touch notebook menu show|hide     the toolbar, without a tap
+    kobo-touch notebook list               notebook files on the Kobo
     kobo-touch ink undo --last             remove the last committed drawing (verified)
     kobo-touch ink undo [N]                N plain history steps (also undoes the user's own strokes)
     kobo-touch ink redo [N]
@@ -64,6 +70,7 @@ Every command prints one JSON object. See docs/INK.md for the agent guide.
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -564,6 +571,13 @@ HINTS = {
     "image-failed": "The Kobo could not composite or apply that image; the detail says why.",
     "bad-image": "Check the image file, --box (inside 1404x1872), --fit and --blend options.",
     "upload-failed": "The image did not reach the Kobo intact; try again.",
+    "confirm-required": "This removes content; repeat with --commit.",
+    "last-page": "A notebook keeps at least one page; clear it instead.",
+    "last-page-not-blank": "The notebook's last page is not blank, so there is no spare page to insert.",
+    "page-failed": "The notebook refused the page change; the detail says why.",
+    "read-failed": "The notebook engine could not export this page; the detail says why.",
+    "too-large": "The export is larger than 1 MiB; read strokes with --box, or jiix without --with-strokes.",
+    "storage-unmounted": "The Kobo's storage is connected to a computer; eject it first.",
     "engine-busy": "The notebook is still processing earlier ink. Wait a few seconds and run the command again.",
     "no-lasso": "This notebook has no lasso tool (older notebook format).",
     "empty-selection": "No strokes matched that box/polygon/circle/layer. Check coordinates with 'ink select'.",
@@ -957,10 +971,14 @@ def cmd_history(session, argv, undo):
 
 
 def cmd_page(session, argv):
-    """ink page [next|prev|N | duplicate | move N]: show, turn or edit the showing page."""
-    opts = Options(argv, (), ("--preview",))
+    """ink page [next|prev|N | duplicate | move N | insert N | clear | delete]: the showing page."""
+    opts = Options(argv, ("--commit",), ("--preview",))
     if not opts.positional:
         return {"command": "page", "state": describe(session.status())}
+    if opts.positional[0] in ("clear", "delete"):
+        return page_destroy(session, opts)
+    if opts.positional[0] == "insert":
+        return page_insert(session, opts)
     if opts.positional[0] in ("duplicate", "move"):
         action = opts.positional[0]
         request = {"op": "page", "action": action}
@@ -997,6 +1015,167 @@ def cmd_page(session, argv):
     out = opts.get("--preview") or default_path("page.png")
     if session.capture(out):
         result["screenshot"] = out
+    return result
+
+
+def page_destroy(session, opts):
+    """page clear | page delete: dry run unless --commit; the plugin backs the notebook up first."""
+    action = opts.positional[0]
+    if len(opts.positional) != 1:
+        raise UsageError(f"page {action} takes no argument; it acts on the showing page")
+    wait_idle()
+    if "--commit" not in opts.flags:
+        state = describe(session.status(refresh=True))
+        what = ("removes this page and everything on it" if action == "delete"
+                else "erases everything on this page (all layers)")
+        return {"command": "page", "ok": True, "action": action, "committed": False, "state": state,
+                "note": f"Nothing was changed. 'page {action}' {what}. Repeat with --commit to do it."}
+    reply = bridge.call({"op": "page", "action": action, "confirm": True}, timeout=180)
+    result = {"command": "page", "ok": True, "action": action, "committed": True,
+              "page": reply.get("from"), "strokes_before": reply.get("ink_before"),
+              "backup": reply.get("backup"), "state": describe(reply["status"])}
+    time.sleep(0.8)
+    out = opts.get("--preview") or default_path("page.png")
+    if session.capture(out):
+        result["screenshot"] = out
+    return result
+
+
+def page_insert(session, opts):
+    """page insert N: move the notebook's blank last page to position N.
+
+    The Kobo keeps one blank page at the end and adds another when it is used,
+    so a new page is that blank one moved into place."""
+    if len(opts.positional) != 2 or not opts.positional[1].isdigit() or int(opts.positional[1]) < 1:
+        raise UsageError("page insert wants the position of the new page, e.g. 'page insert 3'")
+    target = int(opts.positional[1])
+    wait_idle()
+    status = session.status(refresh=True)
+    count = status.get("page_count")
+    if not count or target > count:
+        raise bridge.BridgeError("no-such-page", f"{target} of {count}")
+    reply = bridge.call({"op": "page", "to": count})
+    wait_idle()
+    last = reply["status"]
+    if last.get("ink_strokes") != 0:
+        raise bridge.BridgeError("last-page-not-blank",
+                                 f"page {count} has {last.get('ink_strokes')} strokes", reply)
+    if target != count:
+        reply = bridge.call({"op": "page", "action": "move", "to": target}, timeout=180)
+    result = {"command": "page", "ok": True, "action": "insert", "page": target,
+              "state": describe(reply["status"])}
+    time.sleep(0.8)
+    out = opts.get("--preview") or default_path("page.png")
+    if session.capture(out):
+        result["screenshot"] = out
+    return result
+
+
+def cmd_read(session, argv):
+    """notebook read [strokes|text|jiix]: the showing page's content, straight from the engine."""
+    opts = Options(argv, ("--with-strokes",), ("--detail", "--box", "--out"))
+    what = opts.positional[0] if opts.positional else "strokes"
+    if what not in ("strokes", "text", "jiix") or len(opts.positional) > 1:
+        raise UsageError("read wants strokes, text or jiix")
+    request = {"op": "read", "what": what}
+    if what == "strokes":
+        if opts.get("--detail") is not None:
+            if not opts.get("--detail").isdigit() or int(opts.get("--detail")) > 256:
+                raise UsageError("--detail wants 0..256 points per stroke")
+            request["detail"] = int(opts.get("--detail"))
+        if opts.get("--box"):
+            request["box"] = list(parse_box(opts.get("--box")))
+    elif "--with-strokes" in opts.flags:
+        request["strokes"] = True
+    wait_idle()
+    reply = bridge.call(request, timeout=180)
+    result = {"command": "read", "ok": True, "what": what,
+              "page": reply["status"].get("page_number")}
+    if what == "strokes":
+        payload = {"stroke_total": reply.get("stroke_total"), "strokes": reply.get("strokes", []),
+                   "points_format": reply.get("points_format")}
+        for key in ("strokes_truncated", "points_truncated"):
+            if reply.get(key):
+                payload[key] = True
+        text = json.dumps(payload)
+    else:
+        text = reply.get("content", "")
+    out = opts.get("--out")
+    if out:
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(text)
+        result["file"] = out
+        result["bytes"] = len(text.encode("utf-8"))
+        if what == "strokes":
+            result["stroke_total"] = reply.get("stroke_total")
+            result["returned"] = len(reply.get("strokes", []))
+    elif what == "strokes":
+        result.update(payload)
+    elif what == "jiix":
+        try:
+            result["content"] = json.loads(text) if text else None
+        except ValueError:
+            result["content"] = text
+    else:
+        result["content"] = text
+    return result
+
+
+def cmd_menu(session, argv):
+    """notebook menu show|hide: the notebook's toolbar and page scrubber, without a tap."""
+    opts = Options(argv, (), ())
+    if len(opts.positional) != 1 or opts.positional[0] not in ("show", "hide"):
+        raise UsageError("menu wants show or hide")
+    reply = bridge.call({"op": "menu", "show": opts.positional[0] == "show"})
+    return {"command": "menu", "ok": True, "menu": opts.positional[0], "state": describe(reply["status"])}
+
+
+def cmd_close(session, argv):
+    """notebook close: save the open notebook and leave it, as its Back button does."""
+    Options(argv, (), ())
+    wait_idle()
+    reply = bridge.call({"op": "close"}, timeout=120)
+    name = reply["status"].get("file")
+    deadline = time.time() + 15
+    state = reply["status"]
+    while time.time() < deadline:
+        time.sleep(0.5)
+        state = bridge.status()
+        if not state.get("notebook"):
+            return {"command": "close", "ok": True, "closed": True, "file": name}
+    return {"command": "close", "ok": False, "error": "still-open", "file": name,
+            "hint": "The notebook is still showing; take a screenshot to see why."}
+
+
+NOTEBOOK_ROOTS = ("/mnt/onboard/My Notebooks", "/mnt/onboard/.kobo/bench-src")
+
+
+def cmd_list(session, argv):
+    """notebook list: the notebook files on the Kobo (read-only; opens nothing)."""
+    Options(argv, (), ())
+    script = "grep -q ' /mnt/onboard ' /proc/mounts || { echo UNMOUNTED; exit 0; }\n"
+    for root in NOTEBOOK_ROOTS:
+        script += f"[ -d '{root}' ] && find '{root}' -name '*.nebo' -exec ls -ln {{}} \\;\n"
+    script += "true\n"
+    done = subprocess.run(bridge.ssh_command(), input=script.encode(), capture_output=True, timeout=60)
+    if done.returncode:
+        raise bridge.BridgeError("ssh-failed", done.stderr.decode(errors="replace").strip())
+    text = done.stdout.decode(errors="replace")
+    if "UNMOUNTED" in text:
+        raise bridge.BridgeError("storage-unmounted", "the Kobo is in USB-drive mode")
+    notebooks = []
+    for line in text.splitlines():
+        parts = line.split(None, 8)
+        if len(parts) == 9 and parts[8].endswith(".nebo"):
+            path = parts[8]
+            notebooks.append({"name": os.path.basename(path)[:-5], "path": path, "bytes": int(parts[4]),
+                              "modified": " ".join(parts[5:8])})
+    notebooks.sort(key=lambda entry: entry["path"])
+    result = {"command": "list", "ok": True, "notebooks": notebooks}
+    try:
+        result["open"] = bridge.status().get("file") or None
+    except bridge.BridgeError:
+        pass
     return result
 
 
@@ -1610,6 +1789,14 @@ def run(argv, screenshot=None):
             result = cmd_convert(session, rest)
         elif command == "save":
             result = cmd_save(session, rest)
+        elif command == "read":
+            result = cmd_read(session, rest)
+        elif command == "menu":
+            result = cmd_menu(session, rest)
+        elif command == "close":
+            result = cmd_close(session, rest)
+        elif command == "list":
+            result = cmd_list(session, rest)
         elif command == "bench":
             result = cmd_bench(session, rest)
         elif command == "background":

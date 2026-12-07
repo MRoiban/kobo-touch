@@ -546,5 +546,108 @@ class SelectionCliTests(unittest.TestCase):
                 fn(session, args)
 
 
+
+class NotebookCommandTests(unittest.TestCase):
+    """page clear/delete/insert, read, menu, close and save against a fake bridge."""
+
+    def setUp(self):
+        self.saved = (bridge.call, bridge.status, cli.time.sleep)
+        cli.time.sleep = lambda seconds: None
+        test = self
+
+        class Fake(FakeBridge):
+            def __init__(self):
+                super().__init__()
+                self.page, self.pages, self.open = 2, 5, True
+                self.ink_by_page = {1: 4, 2: 7, 3: 0, 4: 2, 5: 0}
+
+            def status(self):
+                out = super().status()
+                out.update({"notebook": self.open, "page_number": self.page, "page_count": self.pages,
+                            "ink_strokes": self.ink_by_page.get(self.page, 0), "file": "created-empty"})
+                return out
+
+            def call(self, request, timeout=30.0):
+                self.requests.append(request)
+                op, action = request["op"], request.get("action")
+                reply = {"ok": True}
+                if op == "page" and action in ("clear", "delete"):
+                    test.assertIs(request.get("confirm"), True)
+                    reply.update({"from": self.page, "ink_before": self.ink_by_page[self.page],
+                                  "backup": "/mnt/onboard/.kobo/backup.nebo"})
+                    self.ink_by_page[self.page] = 0
+                elif op == "page" and action == "move":
+                    reply.update({"from": self.page, "to": request["to"]})
+                    self.page = request["to"]
+                elif op == "page":
+                    reply.update({"from": self.page, "to": request["to"]})
+                    self.page = request["to"]
+                elif op == "read" and request["what"] == "strokes":
+                    reply.update({"stroke_total": 7, "points_format": "x0,y0,...",
+                                  "strokes": [{"index": 0, "samples": 9, "box": [10, 20, 30, 40],
+                                               "points": [10, 20, 40, 60]}]})
+                elif op == "read":
+                    reply["content"] = '{"type":"Raw Content"}' if request["what"] == "jiix" else "hello"
+                elif op == "close":
+                    self.open = False
+                reply["status"] = self.status()
+                return reply
+
+        self.fake = Fake()
+        bridge.call, bridge.status = self.fake.call, self.fake.status
+
+    def tearDown(self):
+        bridge.call, bridge.status, cli.time.sleep = self.saved
+
+    def test_clear_and_delete_are_dry_runs_without_commit(self):
+        session = cli.Session(screenshot=None)
+        for action in ("clear", "delete"):
+            result = cli.cmd_page(session, [action])
+            self.assertFalse(result["committed"])
+        self.assertFalse([r for r in self.fake.requests if r["op"] == "page"])
+        done = cli.cmd_page(session, ["clear", "--commit"])
+        self.assertTrue(done["committed"])
+        self.assertEqual((done["page"], done["strokes_before"]), (2, 7))
+        self.assertTrue(done["backup"])
+        with self.assertRaises(cli.UsageError):
+            cli.cmd_page(session, ["delete", "3", "--commit"])
+
+    def test_insert_moves_the_blank_last_page(self):
+        session = cli.Session(screenshot=None)
+        result = cli.cmd_page(session, ["insert", "2"])
+        self.assertEqual(result["page"], 2)
+        pages = [r for r in self.fake.requests if r["op"] == "page"]
+        self.assertEqual(pages, [{"op": "page", "to": 5}, {"op": "page", "action": "move", "to": 2}])
+
+    def test_insert_refuses_when_the_last_page_has_ink(self):
+        self.fake.ink_by_page[5] = 3
+        with self.assertRaises(bridge.BridgeError) as caught:
+            cli.cmd_page(cli.Session(screenshot=None), ["insert", "2"])
+        self.assertEqual(caught.exception.error, "last-page-not-blank")
+        self.assertFalse([r for r in self.fake.requests if r.get("action") == "move"])
+
+    def test_read_strokes_text_and_jiix(self):
+        session = cli.Session(screenshot=None)
+        strokes = cli.cmd_read(session, ["strokes", "--detail", "2", "--box", "0,0,100,100"])
+        self.assertEqual(self.fake.requests[-1],
+                         {"op": "read", "what": "strokes", "detail": 2, "box": [0, 0, 100, 100]})
+        self.assertEqual((strokes["stroke_total"], len(strokes["strokes"])), (7, 1))
+        self.assertEqual(cli.cmd_read(session, ["text"])["content"], "hello")
+        self.assertEqual(cli.cmd_read(session, ["jiix", "--with-strokes"])["content"], {"type": "Raw Content"})
+        self.assertIs(self.fake.requests[-1]["strokes"], True)
+        with self.assertRaises(cli.UsageError):
+            cli.cmd_read(session, ["pdf"])
+
+    def test_menu_and_close(self):
+        session = cli.Session(screenshot=None)
+        cli.cmd_menu(session, ["hide"])
+        self.assertEqual(self.fake.requests[-1], {"op": "menu", "show": False})
+        with self.assertRaises(cli.UsageError):
+            cli.cmd_menu(session, ["toggle"])
+        closed = cli.cmd_close(session, [])
+        self.assertTrue(closed["closed"])
+        self.assertEqual(closed["file"], "created-empty")
+
+
 if __name__ == "__main__":
     unittest.main()
