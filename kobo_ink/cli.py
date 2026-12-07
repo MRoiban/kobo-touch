@@ -21,7 +21,7 @@
     kobo-touch notebook background ID|list change the notebook template (this page + new pages)
                                            (also: notebook page, notebook layer)
     kobo-touch notebook read strokes       every stroke: box + points (--detail N, --box, --out FILE)
-    kobo-touch notebook read text|jiix     the recognised text / structured content of the page
+    kobo-touch notebook read text|jiix|html|svg   recognised text / structured content, as the page type allows
     kobo-touch notebook page duplicate | move N | insert N | clear | delete   (clear/delete need --commit)
     kobo-touch notebook save | close       write the file now / save and leave the notebook
     kobo-touch notebook menu show|hide     the toolbar, without a tap
@@ -1031,6 +1031,10 @@ def page_destroy(session, opts):
         return {"command": "page", "ok": True, "action": action, "committed": False, "state": state,
                 "note": f"Nothing was changed. 'page {action}' {what}. Repeat with --commit to do it."}
     reply = bridge.call({"op": "page", "action": action, "confirm": True}, timeout=180)
+    if action == "clear":
+        # The plugin does not save right after a clear; save once the engine has settled.
+        wait_idle()
+        reply["status"] = bridge.call({"op": "save"}, timeout=120)["status"]
     result = {"command": "page", "ok": True, "action": action, "committed": True,
               "page": reply.get("from"), "strokes_before": reply.get("ink_before"),
               "backup": reply.get("backup"), "state": describe(reply["status"])}
@@ -1075,8 +1079,8 @@ def cmd_read(session, argv):
     """notebook read [strokes|text|jiix]: the showing page's content, straight from the engine."""
     opts = Options(argv, ("--with-strokes",), ("--detail", "--box", "--out"))
     what = opts.positional[0] if opts.positional else "strokes"
-    if what not in ("strokes", "text", "jiix") or len(opts.positional) > 1:
-        raise UsageError("read wants strokes, text or jiix")
+    if what not in ("strokes", "text", "jiix", "html", "svg") or len(opts.positional) > 1:
+        raise UsageError("read wants strokes, text, jiix, html or svg")
     request = {"op": "read", "what": what}
     if what == "strokes":
         if opts.get("--detail") is not None:
@@ -1086,6 +1090,8 @@ def cmd_read(session, argv):
         if opts.get("--box"):
             request["box"] = list(parse_box(opts.get("--box")))
     elif "--with-strokes" in opts.flags:
+        if what != "jiix":
+            raise UsageError("--with-strokes applies to 'read jiix'")
         request["strokes"] = True
     wait_idle()
     reply = bridge.call(request, timeout=180)
@@ -1094,9 +1100,9 @@ def cmd_read(session, argv):
     if what == "strokes":
         payload = {"stroke_total": reply.get("stroke_total"), "strokes": reply.get("strokes", []),
                    "points_format": reply.get("points_format")}
-        for key in ("strokes_truncated", "points_truncated"):
+        for key in ("strokes_truncated", "points_truncated", "strokes_unreadable"):
             if reply.get(key):
-                payload[key] = True
+                payload[key] = reply[key]
         text = json.dumps(payload)
     else:
         text = reply.get("content", "")
