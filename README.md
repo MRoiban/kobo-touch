@@ -72,7 +72,7 @@ from the framebuffer.
 ## Drawing on notebook pages (`kobo-touch ink`)
 
 With the [KoboNotebookPlus](https://github.com/MRoiban/KoboNotebookPlus) plugin
-installed (a build with agent bridge protocol 3), `kobo-touch ink` puts real ink on the notebook page that is open:
+installed (agent bridge protocol 3 or later), `kobo-touch ink` puts real ink on the notebook page that is open:
 SVG drawings, single-stroke text, or raw polylines, drawn with the Kobo's own
 pens. It can also select the eraser and the lasso and use them.
 

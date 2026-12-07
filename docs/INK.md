@@ -246,6 +246,39 @@ kobo-touch ink layer select 1   # back to the bottom layer
 - These commands wait until the notebook has finished processing earlier
   ink, and fail with `engine-busy` if it has not settled after 90 s.
 
+## Reading the page, and the notebook as a whole
+
+These need the plugin with bridge protocol 5. They have not been run on a
+Kobo yet; `ink status` shows what the installed plugin offers.
+
+```sh
+kobo-touch notebook read strokes --detail 8      # every stroke: box, sample count, 8 points
+kobo-touch notebook read strokes --box 100,200,600,400 --out strokes.json
+kobo-touch notebook read text                    # recognised text, when the page type has it
+kobo-touch notebook read jiix --out page.json    # structured content (--with-strokes adds ink)
+kobo-touch notebook page duplicate               # copy of the showing page, placed after it
+kobo-touch notebook page move 3                  # the showing page becomes page 3
+kobo-touch notebook page insert 3                # a blank page 3 (the spare last page, moved)
+kobo-touch notebook page clear --commit          # erase everything on the showing page
+kobo-touch notebook page delete --commit         # remove the showing page
+kobo-touch notebook layer rename 2 "Agent"       # added layers only
+kobo-touch notebook layer delete 2 --commit      # the active layer and its ink
+kobo-touch notebook menu hide                    # toolbar off, no tap
+kobo-touch notebook save                         # write the file now
+kobo-touch notebook close                        # save and leave, like Back
+kobo-touch notebook list                         # notebook files on the Kobo
+```
+
+- Stroke points are screen pixels, the same as everywhere else. Strokes of
+  all layers come back together; the notebook does not say which layer a
+  stroke is on (use `ink select --layer N` for that).
+- `page clear`, `page delete` and `layer delete` only describe what they
+  would do unless `--commit` is given. The plugin backs the notebook up
+  first and the reply names the backup. Never use them on the owner's pages
+  unless asked.
+- Opening a notebook still needs taps: `notebook list`, then tap it in
+  My Notebooks.
+
 ## Safety behaviour you can rely on
 
 - **Nothing is drawn without `--commit`.**
