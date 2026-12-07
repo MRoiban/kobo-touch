@@ -47,7 +47,8 @@ on top of existing notes, cut off).
 | `ink write "TEXT"` | Single-stroke text at `--at X,Y` (top-left of the first line's capitals) with `--height` capital height and `--width` wrap width, or inside `--box`. `\n` starts a new line. Fonts: `sans` (default), `script`, `cursive`, `serif`, `bold`. |
 | `ink strokes FILE.json` | Raw polylines `[[[x,y],[x,y],...],...]` in screen pixels, for generated geometry (plots, diagrams) and for the eraser and lasso (`--tool`). |
 | `ink tool NAME` | Select a notebook tool: `ballpoint`, `fountain`, `calligraphy`, `brush`, `highlighter`, `eraser-object`, `eraser-brush`, `lasso`; pens take `--size 0..4` and `--shade 0..4`. |
-| `notebook background [IMAGE\|ID\|list]` | Put a picture (PNG or JPEG) or a paper behind the showing page; `list` shows what is stored. Also available as `ink background`. |
+| `notebook add-image IMAGE` | Composite a PNG or JPEG over the showing page's current background (keeps the template; current page only unless `--apply-to-new-pages`). `--clear` removes the image; `list` shows stored images. |
+| `notebook background [ID\|list]` | Change the notebook template (`Ruled`, `DotNarrow`, `None`, custom templates) for this page and future new pages (`--this-page-only` to leave new pages unchanged). |
 | `ink page [next\|prev\|N]` | Turn to the next, previous or N-th page (from 1). Without an argument, show where you are. |
 | `ink layer [list\|add\|select N]` | The showing page's layers, numbered from the bottom (1 is the page's own layer). `add` puts a new layer on top and makes it active; `select N` makes layer N active. New ink goes to the active layer. |
 | `ink undo --last` | Remove the last committed drawing, and verify it by the page's stroke count and the screenshot taken before it. |
@@ -141,37 +142,47 @@ Notes:
   with a screenshot before and after. Ask the owner before tapping
   **Delete**.
 
-## Page backgrounds (full-resolution pictures)
+## Adding images and changing templates
 
-Ink is strokes: good for line drawings and text, poor for photos, scans and
-shaded artwork. For those, put the picture **behind** the page as its paper:
+Adding an image and changing a notebook template are separate operations:
 
 ```sh
-kobo-touch notebook background photo.jpg                 # fit inside the page (default)
-kobo-touch notebook background scan.png --fit cover      # fill the page, cropping the overflow
-kobo-touch notebook background list                      # stored pictures and Kobo's own papers
-kobo-touch notebook background Ruled                     # any listed id works, built-in papers too
-kobo-touch notebook background None                      # back to a blank page
+# Add an image on top of the current page's template (current page only by default):
+kobo-touch notebook add-image photo.jpg                        # fit inside page over current background
+kobo-touch notebook add-image chart.png --box 54,100,1296,800  # place inside a box; template fills the rest
+kobo-touch notebook add-image diagram.png --box safe           # fit inside the safe box (54,100,1296,1670)
+kobo-touch notebook add-image sketch.png --blend multiply      # let template lines show through white areas
+kobo-touch notebook add-image photo.jpg --replace              # composite over the clean template, discarding earlier images
+kobo-touch notebook add-image form.png --apply-to-new-pages    # opt-in: also inherit on future new pages
+kobo-touch notebook add-image --clear                          # remove added image(s) from this page
+kobo-touch notebook add-image list                             # stored page images
+
+# Change the notebook's template (updates this page AND future new pages):
+kobo-touch notebook background list                            # built-in and custom templates
+kobo-touch notebook background Ruled                           # change template for this page + new pages
+kobo-touch notebook background None                            # blank template
+kobo-touch notebook background Grid --this-page-only           # change only this page
 ```
 
-- It changes **only the showing page**, at once, with no restart. The reply
-  gives the `previous` paper and the command that puts it back.
-- PNG or JPEG. The limits are 24 MB and 16 megapixels; the largest image
-  tried so far is a 2.3-megapixel, 0.4 MB photo. The Kobo scales it to the
-  1404 × 1872 page (`--fit contain`, `cover` or `stretch`) and shows it in
-  gray. For the sharpest result make the image 1404 × 1872 yourself.
-- Ink stays on top of the picture (tested by drawing over one).
-- A picture is stored once on the Kobo, named after its content
-  (`Agent_` + 12 hex digits). Putting the same file on another page uploads
-  nothing and takes about 1.5 s; a first upload of a small image 2.5 s.
-- White in the picture is see-through paper, so a line drawing on white
-  looks like a printed template.
-- The picture lives on the Kobo, not inside the notebook file, so a
-  notebook synced to another device is not expected to show it there.
-  Whether exports (PDF, PNG) include it has not been tested. Up to 200
-  pictures are kept; nothing removes them automatically.
-- Only change the paper of a page when the owner asked for it: a dark photo
-  behind their notes makes them hard to read.
+- **Images preserve your template and never hijack new pages.** `add-image`
+  composites the uploaded PNG or JPEG (up to 24 MB and 16 megapixels) onto the
+  page's current background (`--blend over` by default: transparent PNG pixels
+  and margins outside the image/box keep the template; `--blend multiply` also
+  lets template lines/dots show through opaque white). Even on the last page of
+  a notebook, adding an image does **not** change the notebook's defined
+  template: newly appended pages still inherit the template set in Kobo's
+  "Change page background" menu or `notebook background`. Pass
+  `--apply-to-new-pages` only when you explicitly want future new pages to
+  inherit the image.
+- **Templates update the notebook's defined template.** Changing the template
+  via Kobo's "Change page background" menu or `kobo-touch notebook background`
+  updates the notebook's defined template so newly created pages use it.
+- Ink stays on top of added images, and each composite is cached by content,
+  base background, fit, box and blend (`Agent_` + 12 hex digits), so reusing
+  the same image on another page with the same template skips the upload.
+- Images live on the Kobo under `.kobo/iink/custom-notebook-templates/backgrounds/`,
+  not inside the `.nebo` file, so a notebook synced to another device is not
+  expected to show them there. Up to 200 images are kept.
 
 ## Pages and layers
 
@@ -243,8 +254,10 @@ Commands print `{"ok": false, "error": ..., "hint": ...}` and exit non-zero.
 | `no-such-page`, `no-such-layer` | That page or layer number does not exist; `ink page` and `ink layer list` show what does. |
 | `unexpected-page-size` | The Kobo reports a page that is not 1404 × 1872 at 0,0. Nothing was drawn. |
 | `unavailable` | The plugin on the Kobo is too old for this command, or the firmware is unsupported. |
-| `unknown-background` | No paper with that id; `notebook background list` shows them. |
-| `background-failed`, `upload-failed` | The image could not be read (not PNG/JPEG, over 16 megapixels) or did not arrive intact. |
+| `unknown-background` | No template with that id; `notebook background list` shows them. |
+| `background-failed` | The Kobo could not set that template; the detail says why. |
+| `unknown-image`, `image-failed`, `bad-image` | The Kobo could not composite or apply that image; check the file, `--box` (inside 1404 × 1872), `--fit` and `--blend`. |
+| `upload-failed` | The image did not reach the Kobo intact. |
 
 ## Limits
 

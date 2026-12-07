@@ -11,7 +11,8 @@
     kobo-touch find                       locate the Kobo on the LAN (kobo-screen discovery, then an SSH sweep)
     kobo-touch tree                       Nickel's visible widget tree (kobo-screen plugin only)
     kobo-touch ink ...                    draw and write on the open notebook page (kobo-touch ink --help)
-    kobo-touch notebook background IMG    put a picture behind the showing page; also: notebook page, notebook layer
+    kobo-touch notebook add-image IMG     add an image over the current page's background (current page only by default)
+    kobo-touch notebook background ID     change the page/notebook template (also: notebook page, notebook layer)
 
 Options:  --shot FILE   after tap/hold/swipe, wait 1.2 s and save a screenshot
 
@@ -210,12 +211,16 @@ def main():
         from kobo_ink import cli
         sys.exit(cli.run(rest, lambda path: screenshot(path, quiet=True)))
     if cmd == "notebook":
-        # The open notebook as a whole: its pages, layers and page paper.
-        if not rest or rest[0] not in ("background", "page", "layer", "look", "status"):
-            raise SystemExit("usage: kobo-touch notebook background [IMAGE|ID|list] [--fit contain|cover|stretch]\n"
-                             "       kobo-touch notebook page [next|prev|N]\n"
-                             "       kobo-touch notebook layer [list|add|select N]\n"
-                             "       kobo-touch notebook look [OUT.png]")
+        # The open notebook as a whole: its pages, layers, template and added images.
+        if not rest or rest[0] not in ("add-image", "background", "page", "layer", "look", "status"):
+            raise SystemExit(
+                "usage: kobo-touch notebook add-image IMAGE [--fit contain|cover|stretch] [--box X,Y,W,H|safe] "
+                "[--blend over|multiply] [--replace] [--apply-to-new-pages]\n"
+                "       kobo-touch notebook add-image --clear | list\n"
+                "       kobo-touch notebook background [PAPER_ID|list] [--this-page-only]\n"
+                "       kobo-touch notebook page [next|prev|N]\n"
+                "       kobo-touch notebook layer [list|add|select N]\n"
+                "       kobo-touch notebook look [OUT.png]")
         sys.path.insert(0, HERE)
         from kobo_ink import cli
         sys.exit(cli.run(rest, lambda path: screenshot(path, quiet=True)))
