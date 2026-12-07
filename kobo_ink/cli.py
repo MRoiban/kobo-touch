@@ -9,11 +9,12 @@
     kobo-touch ink layer [list|add|select N]   the page's layers; new ink goes to the active one
     kobo-touch ink select [SELECTOR]       inspect strokes/bbox programmatically (--show / --clear)
     kobo-touch ink move [SELECTOR] --dx DX --dy DY | --to X,Y | --center-to X,Y
+                                           (part of a page's ink is moved through the clipboard: exact, styles kept)
     kobo-touch ink resize [SELECTOR] --scale S | --sx SX --sy SY | --to-box X,Y,W,H [--rotate DEG]
     kobo-touch ink delete [SELECTOR]       instant delete of box/polygon/circle/layer/--all
     kobo-touch ink copy [SELECTOR]         copy selection to clipboard (persists across pages)
     kobo-touch ink paste --at X,Y          paste clipboard at screen pixels (X,Y)
-    kobo-touch ink duplicate [SELECTOR]    clone on current page (--dx/--dy/--to/--scale/--rotate)
+    kobo-touch ink duplicate [SELECTOR]    same-size copy on this page (--dx/--dy, --to or --center-to)
     kobo-touch ink restyle [SELECTOR]      change stroke shade/color/width (--shade/--color/--width-mm/--style)
     kobo-touch ink convert [SELECTOR]      convert selected ink (--state digital-edit|digital-publish|handwriting)
     kobo-touch notebook add-image IMAGE    composite an image over the current page's background
@@ -1581,6 +1582,78 @@ def cmd_select(session, argv):
     return run_selection_op(session, "select", request, opts)
 
 
+def relocate(session, opts, command, keep_original):
+    """Copy the selected strokes, optionally delete the originals, and paste at the new place.
+
+    The notebook moves ink only as whole groups (on a Basic page, all of the page's ink), so a
+    move or copy of some strokes goes through its clipboard instead: exact strokes, styles kept."""
+    selector = {"op": "selection"}
+    add_selector(selector, opts)
+    wait_idle()
+    found = bridge.call(dict(selector, action="select"), timeout=60)
+    count = found.get("stroke_count") or 0
+    if found.get("empty") or count < 1:
+        raise bridge.BridgeError("empty-selection", "", found)
+    box = found.get("box") or {}
+    if not box or abs(box.get("width", 0)) > 20000 or abs(box.get("height", 0)) > 20000:
+        # "--all" has no finite box; take it from the strokes themselves.
+        strokes = bridge.call({"op": "read", "what": "strokes", "detail": 0}, timeout=180).get("strokes", [])
+        if not strokes:
+            raise bridge.BridgeError("empty-selection", "", found)
+        x0 = min(e["box"][0] for e in strokes)
+        y0 = min(e["box"][1] for e in strokes)
+        x1 = max(e["box"][0] + e["box"][2] for e in strokes)
+        y1 = max(e["box"][1] + e["box"][3] for e in strokes)
+        box = {"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0}
+    cx, cy = box["x"] + box["width"] / 2.0, box["y"] + box["height"] / 2.0
+    if opts.get("--to") and opts.get("--center-to"):
+        raise UsageError("give at most one of --to or --center-to")
+    if opts.get("--to"):
+        tx, ty = parse_point(opts.get("--to"), "--to")
+        tx, ty = tx + box["width"] / 2.0, ty + box["height"] / 2.0
+    elif opts.get("--center-to"):
+        tx, ty = parse_point(opts.get("--center-to"), "--center-to")
+    elif opts.get("--dx") is not None or opts.get("--dy") is not None:
+        tx = cx + (length(opts.get("--dx")) if opts.get("--dx") is not None else 0.0)
+        ty = cy + (length(opts.get("--dy")) if opts.get("--dy") is not None else 0.0)
+    else:
+        raise UsageError(f"{command} wants --dx/--dy, --to X,Y or --center-to X,Y")
+    page = session.page_rect()
+    left, top = tx - box["width"] / 2.0, ty - box["height"] / 2.0
+    if (left < page[0] or top < page[1] or left + box["width"] > page[2]
+            or top + box["height"] > page[3]):
+        raise UsageError(f"the {command} would put ink outside the page")
+    bridge.call(dict(selector, action="copy"), timeout=60)
+    result = {"command": command, "ok": True, "method": "clipboard", "stroke_count": count,
+              "box_before": {k: round(box[k], 1) for k in ("x", "y", "width", "height")}}
+    if not keep_original:
+        gone = bridge.call(dict(selector, action="delete"), timeout=60)
+        result["deleted_strokes"] = (gone.get("ink_before") or 0) - (gone.get("ink_after") or 0)
+    pasted = bridge.call({"op": "selection", "action": "paste", "at": [round(tx, 2), round(ty, 2)]}, timeout=60)
+    result["pasted_strokes"] = pasted.get("pasted_strokes")
+    try:
+        # The notebook leaves pasted ink selected; drop the selection frame.
+        bridge.call({"op": "selection", "action": "clear"}, timeout=30)
+    except bridge.BridgeError:
+        pass
+    result["box_after"] = {"x": round(left, 1), "y": round(top, 1), "width": round(box["width"], 1),
+                           "height": round(box["height"], 1)}
+    result["verified"] = (result["pasted_strokes"] == count
+                          and (keep_original or result.get("deleted_strokes") == count))
+    result["ink_after"] = pasted.get("ink_after")
+    if not result["verified"]:
+        result["ok"] = False
+        result["error"] = "count-mismatch"
+        result["hint"] = ("The strokes copied, deleted and pasted do not match the selection; "
+                          "look at the page before doing more.")
+    out = opts.get("--preview")
+    if out:
+        time.sleep(0.4)
+        if session.capture(out):
+            result["screenshot"] = out
+    return result
+
+
 def cmd_move(session, argv):
     opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES + ("--dx", "--dy", "--to", "--center-to"))
     if opts.positional:
@@ -1588,7 +1661,13 @@ def cmd_move(session, argv):
     request = {"op": "selection", "action": "move"}
     add_selector(request, opts)
     add_transform_options(request, opts, require_any=True, allow_scale=False)
-    return run_selection_op(session, "move", request, opts)
+    try:
+        return run_selection_op(session, "move", request, opts)
+    except bridge.BridgeError as error:
+        # Only part of an ink group was selected (the plugin put the group back).
+        if error.error != "partial-group" or "NOT moved back" in str(error.detail) or request.get("current"):
+            raise
+    return relocate(session, opts, "move", keep_original=False)
 
 
 def cmd_resize(session, argv, command="resize"):
@@ -1647,15 +1726,11 @@ def cmd_paste(session, argv):
 
 
 def cmd_duplicate(session, argv):
-    opts = Options(argv, SELECTOR_FLAGS + ("--stretch",),
-                   SELECTOR_VALUES + ("--scale", "--sx", "--sy", "--to-box", "--rotate",
-                                      "--anchor", "--dx", "--dy", "--to", "--center-to"))
+    """ink duplicate SELECTOR --dx/--dy | --to | --center-to: a copy of the selected strokes, same size."""
+    opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES + ("--dx", "--dy", "--to", "--center-to"))
     if opts.positional:
         raise UsageError(f"unexpected argument '{opts.positional[0]}'")
-    request = {"op": "selection", "action": "duplicate"}
-    add_selector(request, opts)
-    add_transform_options(request, opts, require_any=False, allow_scale=True)
-    return run_selection_op(session, "duplicate", request, opts)
+    return relocate(session, opts, "duplicate", keep_original=True)
 
 
 def cmd_restyle(session, argv):

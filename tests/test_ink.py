@@ -438,6 +438,8 @@ class SelectionCliTests(unittest.TestCase):
                 out = {"ok": True, "action": action, "empty": False, "stroke_count": 12,
                        "box": {"x": 100.0, "y": 200.0, "width": 300.0, "height": 150.0},
                        "ink_before": 20, "ink_after": 20, "status": self.fake.status()}
+                if action == "move" and getattr(self, "partial", False):
+                    raise bridge.BridgeError("partial-group", "12 selected, 40 in the ink group; moved back", out)
                 if action in ("move", "resize", "transform"):
                     out["box_before"] = out["box"]
                     out["box_after"] = {"x": 200.0, "y": 250.0, "width": 300.0, "height": 150.0}
@@ -451,6 +453,7 @@ class SelectionCliTests(unittest.TestCase):
                     out["pasted"] = True
                     out["at"] = request["at"]
                     out["ink_after"] = 32
+                    out["pasted_strokes"] = 12
                 elif action == "duplicate":
                     out["duplicated"] = True
                     out["pasted_strokes"] = 12
@@ -525,10 +528,26 @@ class SelectionCliTests(unittest.TestCase):
         self.assertEqual(self.seen[5]["action"], "copy")
         self.assertTrue(p["pasted"] and p["at"] == [700.0, 900.0])
         self.assertEqual(p2["at"], [700.0, 900.0])
-        self.assertTrue(dup["duplicated"] and dup["pasted_strokes"] == 12)
+        self.assertTrue(dup["verified"] and dup["pasted_strokes"] == 12 and dup["method"] == "clipboard")
+        calls = [r for r in self.seen if r["op"] == "selection"]
+        at = [i for i, r in enumerate(calls) if r.get("at") == [550.0, 275.0]]
+        self.assertEqual(len(at), 1)
+        self.assertEqual([r["action"] for r in calls[at[0] - 2:at[0] + 1]], ["select", "copy", "paste"])
         self.assertIn("color: #6e6e6e;", sty["style"])
         self.assertIn("-myscript-pen-width: 0.8;", sty["style"])
         self.assertTrue(conv["converted"] and conv["state"] == "digital-edit")
+
+    def test_move_of_part_of_a_group_goes_through_the_clipboard(self):
+        self.partial = True
+        session = cli.Session(screenshot=None)
+        moved = cli.cmd_move(session, ["--box", "100,200,300,150", "--dy", "400"])
+        actions = [r["action"] for r in self.seen if r["op"] == "selection"]
+        self.assertEqual(actions, ["move", "select", "copy", "delete", "paste"])
+        self.assertEqual(self.seen[-1]["at"], [250.0, 675.0])
+        self.assertEqual((moved["method"], moved["deleted_strokes"], moved["pasted_strokes"], moved["verified"]),
+                         ("clipboard", 12, 12, True))
+        with self.assertRaises(cli.UsageError):
+            cli.cmd_move(session, ["--box", "100,200,300,150", "--dy", "4000"])
 
     def test_selection_usage_validation(self):
         session = cli.Session(screenshot=None)

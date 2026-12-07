@@ -246,10 +246,31 @@ kobo-touch ink layer select 1   # back to the bottom layer
 - These commands wait until the notebook has finished processing earlier
   ink, and fail with `engine-busy` if it has not settled after 90 s.
 
+## What the selection commands really do (measured on the Kobo, 2026-12-07)
+
+- `select`, `restyle`, `delete`, `copy` and `paste` act on exactly the
+  strokes the selector touches. `paste --at X,Y` puts the centre of the
+  copied strokes' box at X,Y.
+- The notebook itself only moves ink as whole groups, and on a Basic
+  notebook page all the ink is one group. So `move` of part of a page, and
+  every `duplicate`, go through the clipboard: copy, (delete the originals,)
+  paste at the new place. The result reports `method: clipboard` and
+  `verified`. Styles are kept. The ink is re-added, so it ends up on the
+  active layer and last in the stroke order.
+- `move --all` and `resize --all` use the notebook's own transform. `resize`
+  of part of a page is refused with `partial-group`; nothing is changed.
+- `duplicate` keeps the size (no `--scale` or `--rotate`).
+- A move or copy that would leave the page is refused before anything
+  changes.
+- `convert` runs without error but its effect on a Basic page was not
+  checked.
+
 ## Reading the page, and the notebook as a whole
 
-These need the plugin with bridge protocol 5. They have not been run on a
-Kobo yet; `ink status` shows what the installed plugin offers.
+These need the plugin with bridge protocol 5 (all run on a Kobo on
+2026-12-07). `read text` is refused on Basic notebooks: the engine offers no
+plain-text export there. After any save the plugin refuses page and layer
+edits for 20 s (`save-settling`); the commands wait for you.
 
 ```sh
 kobo-touch notebook read strokes --detail 8      # every stroke: box, sample count, 8 points
