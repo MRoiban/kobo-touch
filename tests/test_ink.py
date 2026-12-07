@@ -542,8 +542,8 @@ class SelectionCliTests(unittest.TestCase):
         session = cli.Session(screenshot=None)
         moved = cli.cmd_move(session, ["--box", "100,200,300,150", "--dy", "400"])
         actions = [r["action"] for r in self.seen if r["op"] == "selection"]
-        self.assertEqual(actions, ["move", "select", "copy", "delete", "paste"])
-        self.assertEqual(self.seen[-1]["at"], [250.0, 675.0])
+        self.assertEqual(actions, ["move", "select", "copy", "delete", "paste", "clear"])
+        self.assertEqual(self.seen[-2]["at"], [250.0, 675.0])
         self.assertEqual((moved["method"], moved["deleted_strokes"], moved["pasted_strokes"], moved["verified"]),
                          ("clipboard", 12, 12, True))
         with self.assertRaises(cli.UsageError):
