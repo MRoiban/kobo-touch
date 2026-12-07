@@ -133,6 +133,7 @@ def describe(status):
         "page_number": status.get("page_number") or status.get("page_label", ""),
         "page_count": status.get("page_count"),
         "strokes_on_page": status.get("ink_strokes"),
+        "notebook_file_present": status.get("file_present"),
         "background": status.get("background"),
         "notebook_template": status.get("notebook_template"),
         "notebook_file": status.get("file", ""),
@@ -578,6 +579,12 @@ HINTS = {
     "read-failed": "The notebook engine could not export this page; the detail says why.",
     "too-large": "The export is larger than 1 MiB; read strokes with --box, or jiix without --with-strokes.",
     "storage-unmounted": "The Kobo's storage is connected to a computer; eject it first.",
+    "transform-noop": "The notebook accepted the request but nothing moved.",
+    "partial-group": "The notebook moves whole ink groups (ink drawn together). The selection covers only "
+                     "part of a group, so the move was undone. Select the whole group ('notebook read jiix' "
+                     "lists groups), or delete and redraw the part.",
+    "save-failed": "The notebook could not be saved. If 'notebook_file_present' is false the file was left "
+                   "as NAME.nebo~: stop, leave the notebook, and rename it back over SSH.",
     "engine-busy": "The notebook is still processing earlier ink. Wait a few seconds and run the command again.",
     "no-lasso": "This notebook has no lasso tool (older notebook format).",
     "empty-selection": "No strokes matched that box/polygon/circle/layer. Check coordinates with 'ink select'.",
