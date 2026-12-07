@@ -7,6 +7,15 @@
     kobo-touch ink tool NAME               switch the notebook tool (pen types, erasers, lasso)
     kobo-touch ink page [next|prev|N]      show or turn the page (no swiping)
     kobo-touch ink layer [list|add|select N]   the page's layers; new ink goes to the active one
+    kobo-touch ink select [SELECTOR]       inspect strokes/bbox programmatically (--show / --clear)
+    kobo-touch ink move [SELECTOR] --dx DX --dy DY | --to X,Y | --center-to X,Y
+    kobo-touch ink resize [SELECTOR] --scale S | --sx SX --sy SY | --to-box X,Y,W,H [--rotate DEG]
+    kobo-touch ink delete [SELECTOR]       instant delete of box/polygon/circle/layer/--all
+    kobo-touch ink copy [SELECTOR]         copy selection to clipboard (persists across pages)
+    kobo-touch ink paste --at X,Y          paste clipboard at screen pixels (X,Y)
+    kobo-touch ink duplicate [SELECTOR]    clone on current page (--dx/--dy/--to/--scale/--rotate)
+    kobo-touch ink restyle [SELECTOR]      change stroke shade/color/width (--shade/--color/--width-mm/--style)
+    kobo-touch ink convert [SELECTOR]      convert selected ink (--state digital-edit|digital-publish|handwriting)
     kobo-touch notebook add-image IMAGE    composite an image over the current page's background
                                            (keeps template; current page only unless --apply-to-new-pages)
     kobo-touch notebook background ID|list change the notebook template (this page + new pages)
@@ -35,6 +44,14 @@ Text (write):
     --font sans|script|cursive|serif|bold                  --align left|center|right
 Raw strokes:
     --tool NAME       any pen, or eraser-object | eraser-brush | lasso
+Programmatic selection (select/move/resize/delete/copy/duplicate/restyle/convert; no UI lasso):
+    --box X,Y,W,H|safe   select strokes in rectangle (screen pixels or mm/cm/in)
+    --polygon X0,Y0,...  select strokes in polygon (flat pairs or JSON [[x,y],...])
+    --circle CX,CY,R     select strokes in circle
+    --layer N            select whole layer N, or intersect with --box/--polygon/--circle
+    --all                select every stroke on the showing page
+    --current            use the notebook's current UI selection
+    --no-adjust          do not expand partial strokes to whole stroke boundaries
 Output:
     --preview FILE    where to save the preview / result image
     --commit          actually ink it (without this nothing touches the Kobo's page)
@@ -119,6 +136,7 @@ def describe(status):
                         "shade": status.get("highlighter", {}).get("color_index")},
         "eraser_type": TOOL_NAMES.get(status.get("eraser_tool"), str(status.get("eraser_tool"))),
         "lasso_available": bool(status.get("lasso_available")),
+        "programmatic_selection": bool((status.get("can") or {}).get("selection")),
         "menu_open": bool(status.get("menu_open")),
         "busy": bool(status.get("busy")),
     })
@@ -548,6 +566,16 @@ HINTS = {
     "upload-failed": "The image did not reach the Kobo intact; try again.",
     "engine-busy": "The notebook is still processing earlier ink. Wait a few seconds and run the command again.",
     "no-lasso": "This notebook has no lasso tool (older notebook format).",
+    "empty-selection": "No strokes matched that box/polygon/circle/layer. Check coordinates with 'ink select'.",
+    "bad-selector": "Specify --box X,Y,W,H, --polygon ..., --circle CX,CY,R, --layer N, --all, or --current.",
+    "bad-transform": "Check --dx/--dy, --to, --center-to, --scale/--sx/--sy, --to-box, --rotate, and --anchor.",
+    "transform-failed": "The notebook backend refused the transform; check coordinates and scale.",
+    "erase-failed": "The notebook could not erase that selection.",
+    "copy-failed": "The notebook could not copy that selection.",
+    "paste-failed": "Clipboard is empty, or this notebook backend does not support paste (use 'ink duplicate' on the same page).",
+    "duplicate-failed": "The notebook could not duplicate that selection.",
+    "style-failed": "The notebook could not apply that style CSS to the selection.",
+    "convert-failed": "The notebook could not convert that selection (nothing convertible or unsupported part type).",
 }
 
 
@@ -1145,6 +1173,275 @@ def cmd_add_image(session, argv):
     return result
 
 
+def parse_point(text, what):
+    parts = [p for p in str(text).split(",") if p.strip()]
+    if len(parts) != 2:
+        raise UsageError(f"{what} wants X,Y")
+    return [round(length(parts[0]), 2), round(length(parts[1]), 2)]
+
+
+def parse_polygon(text):
+    raw = str(text).strip()
+    if raw.startswith("[") or raw == "-" or os.path.isfile(raw):
+        data = json.loads(read_source(raw) if not raw.startswith("[") else raw)
+        if isinstance(data, list) and data and isinstance(data[0], (list, tuple)):
+            pts = [[round(length(p[0]), 2), round(length(p[1]), 2)] for p in data]
+        elif isinstance(data, list) and len(data) >= 6 and len(data) % 2 == 0:
+            pts = [[round(length(data[i]), 2), round(length(data[i + 1]), 2)]
+                   for i in range(0, len(data), 2)]
+        else:
+            raise UsageError("--polygon JSON wants [[x,y], ...] with at least 3 vertices")
+    else:
+        tokens = [t for t in raw.replace(";", ",").replace(" ", ",").split(",") if t.strip()]
+        if len(tokens) < 6 or len(tokens) % 2 != 0:
+            raise UsageError("--polygon wants at least 3 X,Y pairs (e.g. 100,100,400,100,400,400)")
+        pts = [[round(length(tokens[i]), 2), round(length(tokens[i + 1]), 2)]
+               for i in range(0, len(tokens), 2)]
+    if len(pts) < 3:
+        raise UsageError("--polygon needs at least 3 vertices")
+    return pts
+
+
+def parse_circle(text):
+    parts = [p for p in str(text).split(",") if p.strip()]
+    if len(parts) != 3:
+        raise UsageError("--circle wants CX,CY,R")
+    cx, cy, r = (round(length(p), 2) for p in parts)
+    if r <= 0:
+        raise UsageError("--circle radius must be positive")
+    return [cx, cy, r]
+
+
+SELECTOR_FLAGS = ("--all", "--current", "--no-adjust")
+SELECTOR_VALUES = ("--box", "--polygon", "--circle", "--layer", "--adjust-threshold", "--preview")
+SHADE_HEX = ("#000000", "#3a3a3a", "#6e6e6e", "#9a9a9a", "#c4c4c4")
+ANCHOR_NAMES = ("center", "top-left", "top-right", "bottom-left", "bottom-right")
+
+
+def add_selector(request, opts):
+    if "--current" in opts.flags:
+        request["current"] = True
+    if "--all" in opts.flags:
+        request["all"] = True
+    if opts.get("--box"):
+        raw = opts.get("--box").strip()
+        box = SAFE_BOX if raw.lower() == "safe" else parse_box(raw, "--box")
+        if box[2] <= 0 or box[3] <= 0:
+            raise UsageError("--box width and height must be positive")
+        request["box"] = [round(v, 2) for v in box]
+    if opts.get("--polygon"):
+        request["polygon"] = parse_polygon(opts.get("--polygon"))
+    if opts.get("--circle"):
+        request["circle"] = parse_circle(opts.get("--circle"))
+    if opts.get("--layer"):
+        raw = opts.get("--layer").strip()
+        if not raw.isdigit() or int(raw) < 1:
+            raise UsageError("--layer wants a 1-based layer number")
+        request["layer"] = int(raw)
+    if "--no-adjust" in opts.flags:
+        request["adjust_strokes"] = False
+    if opts.get("--adjust-threshold") is not None:
+        t = float(opts.get("--adjust-threshold"))
+        if not 0.0 <= t <= 1.0:
+            raise UsageError("--adjust-threshold must be between 0 and 1")
+        request["adjust_threshold"] = t
+
+    has_current = bool(request.get("current"))
+    geom = sum(1 for k in ("box", "polygon", "circle", "all") if k in request)
+    if has_current and (geom > 0 or "layer" in request):
+        raise UsageError("--current cannot be combined with --box, --polygon, --circle, --layer, or --all")
+    if geom > 1:
+        raise UsageError("give at most one of --box, --polygon, --circle, or --all")
+    if not has_current and geom == 0 and "layer" not in request:
+        raise UsageError("specify --box, --polygon, --circle, --layer, --all, or --current")
+
+
+def add_transform_options(request, opts, require_any=True, allow_scale=True):
+    added = False
+    if opts.get("--to") and opts.get("--center-to"):
+        raise UsageError("give at most one of --to or --center-to")
+    if opts.get("--to"):
+        request["to"] = parse_point(opts.get("--to"), "--to")
+        added = True
+    elif opts.get("--center-to"):
+        request["center_to"] = parse_point(opts.get("--center-to"), "--center-to")
+        added = True
+    else:
+        if opts.get("--dx") is not None:
+            request["dx"] = round(length(opts.get("--dx")), 2)
+            added = True
+        if opts.get("--dy") is not None:
+            request["dy"] = round(length(opts.get("--dy")), 2)
+            added = True
+
+    if allow_scale:
+        if opts.get("--to-box"):
+            box = parse_box(opts.get("--to-box"), "--to-box")
+            if box[2] <= 0 or box[3] <= 0:
+                raise UsageError("--to-box width and height must be positive")
+            request["to_box"] = [round(v, 2) for v in box]
+            request["keep_aspect"] = "--stretch" not in opts.flags
+            added = True
+        if opts.get("--scale") is not None:
+            request["scale"] = float(opts.get("--scale"))
+            added = True
+        if opts.get("--sx") is not None:
+            request["sx"] = float(opts.get("--sx"))
+            added = True
+        if opts.get("--sy") is not None:
+            request["sy"] = float(opts.get("--sy"))
+            added = True
+        if opts.get("--rotate") is not None:
+            request["rotate"] = float(opts.get("--rotate"))
+            added = True
+        if opts.get("--anchor") is not None:
+            raw = opts.get("--anchor").strip().lower()
+            if raw in ANCHOR_NAMES:
+                request["anchor"] = raw
+            else:
+                request["anchor"] = parse_point(raw, "--anchor")
+    if require_any and not added:
+        raise UsageError("specify transform parameters (--dx/--dy, --to, --center-to, --scale, --sx/--sy, --to-box, or --rotate)")
+
+
+def run_selection_op(session, command, request, opts):
+    wait_idle()
+    reply = bridge.call(request, timeout=60)
+    result = {"command": command, "ok": True}
+    for key in ("action", "empty", "stroke_count", "box", "box_before", "box_after",
+                "shown", "cleared", "deleted", "copied", "pasted", "duplicated",
+                "pasted_strokes", "restyled", "style", "converted", "state",
+                "at", "method", "ink_before", "ink_after"):
+        if key in reply:
+            result[key] = reply[key]
+    out = opts.get("--preview")
+    if out:
+        time.sleep(0.4)
+        if session.capture(out):
+            result["screenshot"] = out
+    return result
+
+
+def cmd_select(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS + ("--show", "--clear"), SELECTOR_VALUES)
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    if "--clear" in opts.flags:
+        return run_selection_op(session, "select", {"op": "selection", "action": "clear"}, opts)
+    request = {"op": "selection", "action": "select"}
+    add_selector(request, opts)
+    if "--show" in opts.flags:
+        request["show"] = True
+    return run_selection_op(session, "select", request, opts)
+
+
+def cmd_move(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES + ("--dx", "--dy", "--to", "--center-to"))
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    request = {"op": "selection", "action": "move"}
+    add_selector(request, opts)
+    add_transform_options(request, opts, require_any=True, allow_scale=False)
+    return run_selection_op(session, "move", request, opts)
+
+
+def cmd_resize(session, argv, command="resize"):
+    opts = Options(argv, SELECTOR_FLAGS + ("--stretch",),
+                   SELECTOR_VALUES + ("--scale", "--sx", "--sy", "--to-box", "--rotate",
+                                      "--anchor", "--dx", "--dy", "--to", "--center-to"))
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    request = {"op": "selection", "action": command}
+    add_selector(request, opts)
+    add_transform_options(request, opts, require_any=True, allow_scale=True)
+    return run_selection_op(session, command, request, opts)
+
+
+def cmd_delete(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES)
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    request = {"op": "selection", "action": "delete"}
+    add_selector(request, opts)
+    return run_selection_op(session, "delete", request, opts)
+
+
+def cmd_copy(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES)
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    request = {"op": "selection", "action": "copy"}
+    add_selector(request, opts)
+    return run_selection_op(session, "copy", request, opts)
+
+
+def cmd_paste(session, argv):
+    opts = Options(argv, (), ("--at", "--preview"))
+    if opts.get("--at"):
+        if opts.positional:
+            raise UsageError("give either --at X,Y or positional coordinates, not both")
+        at = parse_point(opts.get("--at"), "--at")
+    elif len(opts.positional) == 1:
+        at = parse_point(opts.positional[0], "paste")
+    elif len(opts.positional) == 2:
+        at = [round(length(opts.positional[0]), 2), round(length(opts.positional[1]), 2)]
+    else:
+        raise UsageError("paste wants --at X,Y (or positional X Y)")
+    request = {"op": "selection", "action": "paste", "at": at}
+    return run_selection_op(session, "paste", request, opts)
+
+
+def cmd_duplicate(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS + ("--stretch",),
+                   SELECTOR_VALUES + ("--scale", "--sx", "--sy", "--to-box", "--rotate",
+                                      "--anchor", "--dx", "--dy", "--to", "--center-to"))
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    request = {"op": "selection", "action": "duplicate"}
+    add_selector(request, opts)
+    add_transform_options(request, opts, require_any=False, allow_scale=True)
+    return run_selection_op(session, "duplicate", request, opts)
+
+
+def cmd_restyle(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES + ("--style", "--color", "--shade", "--width-mm"))
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    request = {"op": "selection", "action": "restyle"}
+    add_selector(request, opts)
+    parts = []
+    if opts.get("--style"):
+        parts.append(opts.get("--style").strip())
+    if opts.get("--shade") is not None:
+        raw = opts.get("--shade").strip()
+        if not raw.isdigit() or not 0 <= int(raw) <= 4:
+            raise UsageError("--shade must be 0..4 (0 black .. 4 lightest gray)")
+        parts.append(f"color: {SHADE_HEX[int(raw)]};")
+    if opts.get("--color"):
+        parts.append(f"color: {opts.get('--color').strip()};")
+    if opts.get("--width-mm") is not None:
+        w = float(opts.get("--width-mm"))
+        if w <= 0 or w > 25:
+            raise UsageError("--width-mm must be between 0 and 25")
+        parts.append(f"-myscript-pen-width: {w:.3g};")
+    if not parts:
+        raise UsageError("restyle requires --style CSS, --shade 0..4, --color #RRGGBB, or --width-mm MM")
+    request["style"] = " ".join(parts)
+    return run_selection_op(session, "restyle", request, opts)
+
+
+def cmd_convert(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES + ("--state",))
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    state = opts.get("--state", "digital-edit")
+    if state not in ("digital-edit", "digital-publish", "handwriting"):
+        raise UsageError("--state must be digital-edit, digital-publish, or handwriting")
+    request = {"op": "selection", "action": "convert", "state": state}
+    add_selector(request, opts)
+    return run_selection_op(session, "convert", request, opts)
+
+
 def cmd_bench(session, argv):
     """ink bench: draw a test pattern and measure how much lands, and how fast."""
     opts = Options(argv, ("--commit", "--force"), ("--strokes",))
@@ -1231,6 +1528,24 @@ def run(argv, screenshot=None):
             result = cmd_page(session, rest)
         elif command == "layer":
             result = cmd_layer(session, rest)
+        elif command == "select":
+            result = cmd_select(session, rest)
+        elif command == "move":
+            result = cmd_move(session, rest)
+        elif command in ("resize", "transform"):
+            result = cmd_resize(session, rest, command)
+        elif command in ("delete", "erase"):
+            result = cmd_delete(session, rest)
+        elif command == "copy":
+            result = cmd_copy(session, rest)
+        elif command == "paste":
+            result = cmd_paste(session, rest)
+        elif command == "duplicate":
+            result = cmd_duplicate(session, rest)
+        elif command == "restyle":
+            result = cmd_restyle(session, rest)
+        elif command == "convert":
+            result = cmd_convert(session, rest)
         elif command == "bench":
             result = cmd_bench(session, rest)
         elif command == "background":

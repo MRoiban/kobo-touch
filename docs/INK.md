@@ -51,6 +51,14 @@ on top of existing notes, cut off).
 | `notebook background [ID\|list]` | Change the notebook template (`Ruled`, `DotNarrow`, `None`, custom templates) for this page and future new pages (`--this-page-only` to leave new pages unchanged). |
 | `ink page [next\|prev\|N]` | Turn to the next, previous or N-th page (from 1). Without an argument, show where you are. |
 | `ink layer [list\|add\|select N]` | The showing page's layers, numbered from the bottom (1 is the page's own layer). `add` puts a new layer on top and makes it active; `select N` makes layer N active. New ink goes to the active layer. |
+| `ink select [SELECTOR]` | Programmatically inspect strokes and bounding box in a region/layer (`--show` highlights on screen; `--clear` clears selection). No lasso stroke or popup UI. |
+| `ink move [SELECTOR]` | Move selected strokes directly via MyScript transform (`--dx`/`--dy`, `--to X,Y`, or `--center-to X,Y`). Undoable. |
+| `ink resize [SELECTOR]` | Scale, fit, or rotate selected strokes directly (`--scale S`, `--sx`/`--sy`, `--to-box X,Y,W,H [--stretch]`, `--rotate DEG`, `--anchor`). Alias: `ink transform`. |
+| `ink delete [SELECTOR]` | Instantly erase strokes matching `--box`, `--polygon`, `--circle`, `--layer N`, `--all`, or `--current`. Alias: `ink erase`. |
+| `ink copy [SELECTOR]` / `ink paste --at X,Y` | Copy selection to MyScript clipboard (persists across `ink page` turns) and paste at screen pixels `(X, Y)`. |
+| `ink duplicate [SELECTOR]` | Clone selection on the current page in one undoable transaction (supports `--dx`/`--dy`/`--to`/`--scale`/`--rotate`; never overwrites clipboard). |
+| `ink restyle [SELECTOR]` | Recolor or change stroke width in place (`--shade 0..4`, `--color #RRGGBB`, `--width-mm MM`, or `--style CSS`). |
+| `ink convert [SELECTOR]` | Convert selected handwriting/shapes programmatically (`--state digital-edit\|digital-publish\|handwriting`). |
 | `ink undo --last` | Remove the last committed drawing, and verify it by the page's stroke count and the screenshot taken before it. |
 | `ink undo [N]` / `ink redo [N]` | Plain notebook history steps. These also undo the owner's own strokes; prefer `--last`. |
 | `ink status` | State only (no screenshot). |
@@ -112,6 +120,39 @@ Things that go wrong, and what to do:
   Vary sizes, overlap things, leave empty space.
 - **Text in drawings.** Keep labels at 3 mm capital height or more; for
   paragraphs use `ink write`, which wraps and reports `next_line_y`.
+
+## Programmatic selection & editing (fast — no lasso UI)
+
+Prefer these commands over drawing simulated lasso strokes (`ink strokes --tool lasso`) and tapping popup menus:
+
+```sh
+# Inspect what is inside a region (or on a layer) without touching the UI:
+kobo-touch ink select --box 100,200,500,400
+kobo-touch ink select --box 100,200,500,400 --layer 2      # box intersected with layer 2
+
+# Move, resize, fit-to-box, or rotate directly (one undoable transaction, milliseconds):
+kobo-touch ink move --box 100,200,500,400 --dx 200 --dy -50
+kobo-touch ink move --layer 2 --to 80,150
+kobo-touch ink resize --box 100,200,500,400 --scale 1.4 --rotate 15
+kobo-touch ink resize --box 100,200,500,400 --to-box 54,100,600,500
+
+# Duplicate on the same page, or copy & paste across pages:
+kobo-touch ink duplicate --box 100,200,300,300 --dx 350 --dy 0
+kobo-touch ink copy --box 100,200,300,300
+kobo-touch ink page next
+kobo-touch ink paste --at 400,500
+
+# Instant delete (box, polygon, circle, whole layer, or whole page):
+kobo-touch ink delete --box 100,200,300,300
+kobo-touch ink delete --layer 2
+kobo-touch ink delete --all
+
+# Restyle or convert in place:
+kobo-touch ink restyle --layer 2 --shade 2 --width-mm 0.8
+kobo-touch ink convert --box 100,200,800,300
+```
+
+Pass `--preview out.png` to any selection command if you want a screenshot afterwards (omitted by default so chained edits stay fast).
 
 ## Using the owner's tools
 
