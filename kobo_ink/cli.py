@@ -579,6 +579,7 @@ HINTS = {
     "read-failed": "The notebook engine could not export this page; the detail says why.",
     "too-large": "The export is larger than 1 MiB; read strokes with --box, or jiix without --with-strokes.",
     "storage-unmounted": "The Kobo's storage is connected to a computer; eject it first.",
+    "nothing-pasted": "Nothing was added to the page: the clipboard was empty, or the copy took nothing.",
     "transform-noop": "The notebook accepted the request but nothing moved.",
     "partial-group": "The notebook moves whole ink groups (ink drawn together). The selection covers only "
                      "part of a group, so the move was undone. Select the whole group ('notebook read jiix' "
