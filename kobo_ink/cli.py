@@ -957,10 +957,29 @@ def cmd_history(session, argv, undo):
 
 
 def cmd_page(session, argv):
-    """ink page [next|prev|N]: show or change the page that is showing."""
+    """ink page [next|prev|N | duplicate | move N]: show, turn or edit the showing page."""
     opts = Options(argv, (), ("--preview",))
     if not opts.positional:
         return {"command": "page", "state": describe(session.status())}
+    if opts.positional[0] in ("duplicate", "move"):
+        action = opts.positional[0]
+        request = {"op": "page", "action": action}
+        if action == "move":
+            if len(opts.positional) != 2 or not opts.positional[1].isdigit() or int(opts.positional[1]) < 1:
+                raise UsageError("page move wants the new page number, e.g. 'page move 3'")
+            request["to"] = int(opts.positional[1])
+        elif len(opts.positional) != 1:
+            raise UsageError("page duplicate takes no argument")
+        wait_idle()
+        reply = bridge.call(request, timeout=180)
+        result = {"command": "page", "ok": True, "action": action, "from": reply.get("from"),
+                  "to": reply.get("to"), "state": describe(reply["status"]),
+                  "backup": "The plugin saved a backup of the notebook before changing it."}
+        time.sleep(0.8)
+        out = opts.get("--preview") or default_path("page.png")
+        if session.capture(out):
+            result["screenshot"] = out
+        return result
     if len(opts.positional) != 1:
         raise UsageError("page wants next, prev or a page number")
     word = opts.positional[0]
@@ -982,16 +1001,40 @@ def cmd_page(session, argv):
 
 
 def cmd_layer(session, argv):
-    """ink layer [list|add|select N]: the showing page's layers."""
-    opts = Options(argv, (), ())
+    """ink layer [list|add|select N|rename N NAME|delete N --commit]: the showing page's layers."""
+    opts = Options(argv, ("--commit",), ())
     action = opts.positional[0] if opts.positional else "list"
     request = {"op": "layer", "action": action}
-    if action == "select":
+    if action == "rename":
+        if len(opts.positional) < 3 or not opts.positional[1].isdigit():
+            raise UsageError("layer rename wants a layer number and a name")
+        request["layer"] = int(opts.positional[1])
+        request["name"] = " ".join(opts.positional[2:])
+    elif action == "delete":
+        if len(opts.positional) != 2 or not opts.positional[1].isdigit():
+            raise UsageError("layer delete wants the number of the active layer")
+        number = int(opts.positional[1])
+        if "--commit" not in opts.flags:
+            wait_idle()
+            reply = bridge.call({"op": "layer", "action": "list"}, timeout=120)
+            count = None
+            try:
+                count = bridge.call({"op": "selection", "action": "select", "layer": number},
+                                    timeout=60).get("stroke_count")
+            except bridge.BridgeError:
+                pass
+            return {"command": "layer", "ok": True, "action": "delete", "committed": False,
+                    "layer": number, "active": reply.get("active"), "strokes_on_layer": count,
+                    "note": "Nothing was deleted. Deleting removes the layer and all ink on it; "
+                            "select the layer, then repeat with --commit."}
+        request["layer"] = number
+        request["confirm"] = True
+    elif action == "select":
         if len(opts.positional) != 2 or not opts.positional[1].isdigit():
             raise UsageError("layer select wants a layer number (1 is the bottom layer)")
         request["layer"] = int(opts.positional[1])
     elif action not in ("list", "add") or len(opts.positional) > 1:
-        raise UsageError("layer wants list, add or select N")
+        raise UsageError("layer wants list, add, select N, rename N NAME or delete N")
     wait_idle()
     reply = bridge.call(request, timeout=120)
     result = {"command": "layer", "ok": True, "action": action,
@@ -999,9 +1042,19 @@ def cmd_layer(session, argv):
                          for entry in reply.get("layers", [])],
               "active": reply.get("active"),
               "note": "New ink (yours and the owner's) goes to the active layer. Layers belong to one page."}
-    if action == "add":
-        result["backup"] = "The plugin saved a backup of the notebook before adding the layer."
+    if action in ("add", "delete"):
+        result["backup"] = "The plugin saved a backup of the notebook before changing the layers."
+    if action == "delete":
+        result["committed"] = True
     return result
+
+
+def cmd_save(session, argv):
+    """notebook save: write the open notebook to its file now."""
+    Options(argv, (), ())
+    wait_idle()
+    reply = bridge.call({"op": "save"}, timeout=120)
+    return {"command": "save", "ok": True, "file": reply["status"].get("file")}
 
 
 FITS = ("contain", "cover", "stretch")
@@ -1358,12 +1411,21 @@ def cmd_resize(session, argv, command="resize"):
 
 
 def cmd_delete(session, argv):
-    opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES)
+    opts = Options(argv, SELECTOR_FLAGS + ("--commit",), SELECTOR_VALUES)
     if opts.positional:
         raise UsageError(f"unexpected argument '{opts.positional[0]}'")
     request = {"op": "selection", "action": "delete"}
     add_selector(request, opts)
-    return run_selection_op(session, "delete", request, opts)
+    if "--commit" not in opts.flags:
+        # Preview first: report what would go, delete nothing.
+        request["action"] = "select"
+        result = run_selection_op(session, "delete", request, opts)
+        result["committed"] = False
+        result["note"] = "Nothing was deleted. Repeat with --commit to delete these strokes."
+        return result
+    result = run_selection_op(session, "delete", request, opts)
+    result["committed"] = True
+    return result
 
 
 def cmd_copy(session, argv):
@@ -1546,6 +1608,8 @@ def run(argv, screenshot=None):
             result = cmd_restyle(session, rest)
         elif command == "convert":
             result = cmd_convert(session, rest)
+        elif command == "save":
+            result = cmd_save(session, rest)
         elif command == "bench":
             result = cmd_bench(session, rest)
         elif command == "background":
