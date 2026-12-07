@@ -51,6 +51,14 @@ on top of existing notes, cut off).
 | `notebook background [ID\|list]` | Change the notebook template (`Ruled`, `DotNarrow`, `None`, custom templates) for this page and future new pages (`--this-page-only` to leave new pages unchanged). |
 | `ink page [next\|prev\|N]` | Turn to the next, previous or N-th page (from 1). Without an argument, show where you are. |
 | `ink layer [list\|add\|select N]` | The showing page's layers, numbered from the bottom (1 is the page's own layer). `add` puts a new layer on top and makes it active; `select N` makes layer N active. New ink goes to the active layer. |
+| `ink select [SELECTOR]` | Programmatically inspect strokes and bounding box in a region/layer (`--show` highlights on screen; `--clear` clears selection). No lasso stroke or popup UI. |
+| `ink move [SELECTOR]` | Move selected strokes directly via MyScript transform (`--dx`/`--dy`, `--to X,Y`, or `--center-to X,Y`). Undoable. |
+| `ink resize [SELECTOR]` | Scale, fit, or rotate selected strokes directly (`--scale S`, `--sx`/`--sy`, `--to-box X,Y,W,H [--stretch]`, `--rotate DEG`, `--anchor`). Alias: `ink transform`. |
+| `ink delete [SELECTOR]` | Instantly erase strokes matching `--box`, `--polygon`, `--circle`, `--layer N`, `--all`, or `--current`. Alias: `ink erase`. |
+| `ink copy [SELECTOR]` / `ink paste --at X,Y` | Copy selection to MyScript clipboard (persists across `ink page` turns) and paste at screen pixels `(X, Y)`. |
+| `ink duplicate [SELECTOR]` | Clone selection on the current page in one undoable transaction (supports `--dx`/`--dy`/`--to`/`--scale`/`--rotate`; never overwrites clipboard). |
+| `ink restyle [SELECTOR]` | Recolor or change stroke width in place (`--shade 0..4`, `--color #RRGGBB`, `--width-mm MM`, or `--style CSS`). |
+| `ink convert [SELECTOR]` | Convert selected handwriting/shapes programmatically (`--state digital-edit\|digital-publish\|handwriting`). |
 | `ink undo --last` | Remove the last committed drawing, and verify it by the page's stroke count and the screenshot taken before it. |
 | `ink undo [N]` / `ink redo [N]` | Plain notebook history steps. These also undo the owner's own strokes; prefer `--last`. |
 | `ink status` | State only (no screenshot). |
@@ -112,6 +120,39 @@ Things that go wrong, and what to do:
   Vary sizes, overlap things, leave empty space.
 - **Text in drawings.** Keep labels at 3 mm capital height or more; for
   paragraphs use `ink write`, which wraps and reports `next_line_y`.
+
+## Programmatic selection & editing (fast — no lasso UI)
+
+Prefer these commands over drawing simulated lasso strokes (`ink strokes --tool lasso`) and tapping popup menus:
+
+```sh
+# Inspect what is inside a region (or on a layer) without touching the UI:
+kobo-touch ink select --box 100,200,500,400
+kobo-touch ink select --box 100,200,500,400 --layer 2      # box intersected with layer 2
+
+# Move, resize, fit-to-box, or rotate directly (one undoable transaction, milliseconds):
+kobo-touch ink move --box 100,200,500,400 --dx 200 --dy -50
+kobo-touch ink move --layer 2 --to 80,150
+kobo-touch ink resize --box 100,200,500,400 --scale 1.4 --rotate 15
+kobo-touch ink resize --box 100,200,500,400 --to-box 54,100,600,500
+
+# Duplicate on the same page, or copy & paste across pages:
+kobo-touch ink duplicate --box 100,200,300,300 --dx 350 --dy 0
+kobo-touch ink copy --box 100,200,300,300
+kobo-touch ink page next
+kobo-touch ink paste --at 400,500
+
+# Instant delete (box, polygon, circle, whole layer, or whole page):
+kobo-touch ink delete --box 100,200,300,300
+kobo-touch ink delete --layer 2
+kobo-touch ink delete --all
+
+# Restyle or convert in place:
+kobo-touch ink restyle --layer 2 --shade 2 --width-mm 0.8
+kobo-touch ink convert --box 100,200,800,300
+```
+
+Pass `--preview out.png` to any selection command if you want a screenshot afterwards (omitted by default so chained edits stay fast).
 
 ## Using the owner's tools
 
@@ -204,6 +245,60 @@ kobo-touch ink layer select 1   # back to the bottom layer
   and the screenshot before drawing.
 - These commands wait until the notebook has finished processing earlier
   ink, and fail with `engine-busy` if it has not settled after 90 s.
+
+## What the selection commands really do (measured on the Kobo, 2026-12-07)
+
+- `select`, `restyle`, `delete`, `copy` and `paste` act on exactly the
+  strokes the selector touches. `paste --at X,Y` puts the centre of the
+  copied strokes' box at X,Y.
+- The notebook itself only moves ink as whole groups, and on a Basic
+  notebook page all the ink is one group. So `move` of part of a page, and
+  every `duplicate`, go through the clipboard: copy, (delete the originals,)
+  paste at the new place. The result reports `method: clipboard` and
+  `verified`. Styles are kept. The ink is re-added, so it ends up on the
+  active layer and last in the stroke order.
+- `move --all` and `resize --all` use the notebook's own transform. `resize`
+  of part of a page is refused with `partial-group`; nothing is changed.
+- `duplicate` keeps the size (no `--scale` or `--rotate`).
+- A move or copy that would leave the page is refused before anything
+  changes.
+- `convert` runs without error but its effect on a Basic page was not
+  checked.
+
+## Reading the page, and the notebook as a whole
+
+These need the plugin with bridge protocol 5 (all run on a Kobo on
+2026-12-07). `read text` is refused on Basic notebooks: the engine offers no
+plain-text export there. After any save the plugin refuses page and layer
+edits for 20 s (`save-settling`); the commands wait for you.
+
+```sh
+kobo-touch notebook read strokes --detail 8      # every stroke: box, sample count, 8 points
+kobo-touch notebook read strokes --box 100,200,600,400 --out strokes.json
+kobo-touch notebook read text                    # recognised text, when the page type has it
+kobo-touch notebook read jiix --out page.json    # structured content (--with-strokes adds ink)
+kobo-touch notebook page duplicate               # copy of the showing page, placed after it
+kobo-touch notebook page move 3                  # the showing page becomes page 3
+kobo-touch notebook page insert 3                # a blank page 3 (the spare last page, moved)
+kobo-touch notebook page clear --commit          # erase everything on the showing page
+kobo-touch notebook page delete --commit         # remove the showing page
+kobo-touch notebook layer rename 2 "Agent"       # added layers only
+kobo-touch notebook layer delete 2 --commit      # the active layer and its ink
+kobo-touch notebook menu hide                    # toolbar off, no tap
+kobo-touch notebook save                         # write the file now
+kobo-touch notebook close                        # save and leave, like Back
+kobo-touch notebook list                         # notebook files on the Kobo
+```
+
+- Stroke points are screen pixels, the same as everywhere else. Strokes of
+  all layers come back together; the notebook does not say which layer a
+  stroke is on (use `ink select --layer N` for that).
+- `page clear`, `page delete` and `layer delete` only describe what they
+  would do unless `--commit` is given. The plugin backs the notebook up
+  first and the reply names the backup. Never use them on the owner's pages
+  unless asked.
+- Opening a notebook still needs taps: `notebook list`, then tap it in
+  My Notebooks.
 
 ## Safety behaviour you can rely on
 

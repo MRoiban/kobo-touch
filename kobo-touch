@@ -212,14 +212,17 @@ def main():
         sys.exit(cli.run(rest, lambda path: screenshot(path, quiet=True)))
     if cmd == "notebook":
         # The open notebook as a whole: its pages, layers, template and added images.
-        if not rest or rest[0] not in ("add-image", "background", "page", "layer", "look", "status"):
+        if not rest or rest[0] not in ("add-image", "background", "page", "layer", "look", "status", "save", "close",
+                                       "read", "menu", "list"):
             raise SystemExit(
                 "usage: kobo-touch notebook add-image IMAGE [--fit contain|cover|stretch] [--box X,Y,W,H|safe] "
                 "[--blend over|multiply] [--replace] [--apply-to-new-pages]\n"
                 "       kobo-touch notebook add-image --clear | list\n"
                 "       kobo-touch notebook background [PAPER_ID|list] [--this-page-only]\n"
-                "       kobo-touch notebook page [next|prev|N]\n"
-                "       kobo-touch notebook layer [list|add|select N]\n"
+                "       kobo-touch notebook page [next|prev|N | duplicate | move N | insert N | clear | delete]\n"
+                "       kobo-touch notebook layer [list|add|select N|rename N NAME|delete N]\n"
+                "       kobo-touch notebook read [strokes|text|jiix] [--detail N] [--box X,Y,W,H] [--out FILE]\n"
+                "       kobo-touch notebook save | close | list | menu show|hide\n"
                 "       kobo-touch notebook look [OUT.png]")
         sys.path.insert(0, HERE)
         from kobo_ink import cli

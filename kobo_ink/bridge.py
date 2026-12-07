@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 import uuid
 
 SSH = os.environ.get("KOBO_SSH", "kobo")
@@ -45,7 +46,21 @@ def _encode(request):
 
 
 def call(request, timeout=30.0):
-    """Send one request and return the reply dict. Raises BridgeError."""
+    """Send one request and return the reply dict. Raises BridgeError.
+
+    The plugin refuses page and layer edits for a while after any save
+    ("save-settling", detail = milliseconds left); wait that out here."""
+    for _ in range(3):
+        try:
+            return _call_once(request, timeout)
+        except BridgeError as error:
+            if error.error != "save-settling" or not str(error.detail).isdigit():
+                raise
+            time.sleep(int(error.detail) / 1000.0 + 0.3)
+    return _call_once(request, timeout)
+
+
+def _call_once(request, timeout=30.0):
     rid = uuid.uuid4().hex[:16]
     body = _encode(request)
     if "KNP_EOF" in body:

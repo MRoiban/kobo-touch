@@ -425,5 +425,248 @@ class CountedSendTests(unittest.TestCase):
         self.assertGreater(full, empty)
 
 
+class SelectionCliTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = (bridge.call, bridge.status)
+        self.seen = []
+        self.fake = FakeBridge()
+
+        def fake_call(request, timeout=30.0):
+            self.seen.append(request)
+            if request["op"] == "selection":
+                action = request["action"]
+                out = {"ok": True, "action": action, "empty": False, "stroke_count": 12,
+                       "box": {"x": 100.0, "y": 200.0, "width": 300.0, "height": 150.0},
+                       "ink_before": 20, "ink_after": 20, "status": self.fake.status()}
+                if action == "move" and getattr(self, "partial", False):
+                    raise bridge.BridgeError("partial-group", "12 selected, 40 in the ink group; moved back", out)
+                if action in ("move", "resize", "transform"):
+                    out["box_before"] = out["box"]
+                    out["box_after"] = {"x": 200.0, "y": 250.0, "width": 300.0, "height": 150.0}
+                    out["method"] = "editor"
+                elif action == "delete":
+                    out["deleted"] = True
+                    out["ink_after"] = 8
+                elif action == "copy":
+                    out["copied"] = True
+                elif action == "paste":
+                    out["pasted"] = True
+                    out["at"] = request["at"]
+                    out["ink_after"] = 32
+                    out["pasted_strokes"] = 12
+                elif action == "duplicate":
+                    out["duplicated"] = True
+                    out["pasted_strokes"] = 12
+                    out["ink_after"] = 32
+                elif action == "restyle":
+                    out["restyled"] = True
+                    out["style"] = request["style"]
+                elif action == "convert":
+                    out["converted"] = True
+                    out["state"] = request["state"]
+                elif action == "clear":
+                    out["cleared"] = True
+                return out
+            return self.fake.call(request, timeout)
+
+        bridge.call = fake_call
+        bridge.status = self.fake.status
+
+    def tearDown(self):
+        bridge.call, bridge.status = self.saved
+
+    def test_select_inspect_show_clear_and_selectors(self):
+        session = cli.Session(screenshot=None)
+        r_box = cli.cmd_select(session, ["--box", "100,200,300,150"])
+        r_poly = cli.cmd_select(session, ["--polygon", "10,10,200,10,200,200", "--layer", "2", "--no-adjust"])
+        r_circ = cli.cmd_select(session, ["--circle", "500,600,100", "--show"])
+        r_all = cli.cmd_select(session, ["--all"])
+        r_cur = cli.cmd_select(session, ["--current"])
+        r_clr = cli.cmd_select(session, ["--clear"])
+
+        self.assertTrue(r_box["ok"] and r_box["stroke_count"] == 12)
+        self.assertEqual(self.seen[0], {"op": "selection", "action": "select", "box": [100.0, 200.0, 300.0, 150.0]})
+        self.assertEqual(self.seen[1]["polygon"], [[10.0, 10.0], [200.0, 10.0], [200.0, 200.0]])
+        self.assertEqual(self.seen[1]["layer"], 2)
+        self.assertFalse(self.seen[1]["adjust_strokes"])
+        self.assertEqual(self.seen[2]["circle"], [500.0, 600.0, 100.0])
+        self.assertTrue(self.seen[2]["show"])
+        self.assertTrue(self.seen[3]["all"])
+        self.assertTrue(self.seen[4]["current"])
+        self.assertTrue(r_clr["cleared"])
+        self.assertEqual(self.seen[5], {"op": "selection", "action": "clear"})
+
+    def test_move_resize_delete_copy_paste_duplicate_restyle_convert(self):
+        session = cli.Session(screenshot=None)
+        cli.cmd_move(session, ["--box", "safe", "--dx", "1in", "--dy", "-50"])
+        cli.cmd_move(session, ["--layer", "2", "--to", "200,300"])
+        cli.cmd_resize(session, ["--box", "100,100,200,200", "--scale", "1.5", "--rotate", "45", "--anchor", "top-left"])
+        cli.cmd_resize(session, ["--all", "--to-box", "50,100,600,400", "--stretch"])
+        dry = cli.cmd_delete(session, ["--layer", "2"])
+        self.assertFalse(dry["committed"])
+        self.assertNotIn("deleted", dry)
+        self.assertEqual(self.seen.pop()["action"], "select")
+        d = cli.cmd_delete(session, ["--layer", "2"] + ["--commit"])
+        cli.cmd_copy(session, ["--box", "100,100,200,200"])
+        p = cli.cmd_paste(session, ["--at", "700,900"])
+        p2 = cli.cmd_paste(session, ["700", "900"])
+        dup = cli.cmd_duplicate(session, ["--box", "100,100,200,200", "--dx", "300", "--dy", "0"])
+        sty = cli.cmd_restyle(session, ["--all", "--shade", "2", "--width-mm", "0.8"])
+        conv = cli.cmd_convert(session, ["--box", "100,100,500,300", "--state", "digital-edit"])
+
+        self.assertAlmostEqual(self.seen[0]["dx"], 227.0)
+        self.assertEqual(self.seen[0]["dy"], -50.0)
+        self.assertEqual(self.seen[0]["box"], list(cli.SAFE_BOX))
+        self.assertEqual(self.seen[1]["to"], [200.0, 300.0])
+        self.assertEqual(self.seen[2]["scale"], 1.5)
+        self.assertEqual(self.seen[2]["rotate"], 45.0)
+        self.assertEqual(self.seen[2]["anchor"], "top-left")
+        self.assertEqual(self.seen[3]["to_box"], [50.0, 100.0, 600.0, 400.0])
+        self.assertFalse(self.seen[3]["keep_aspect"])
+        self.assertTrue(d["deleted"])
+        self.assertEqual(d["ink_after"], 8)
+        self.assertEqual(self.seen[5]["action"], "copy")
+        self.assertTrue(p["pasted"] and p["at"] == [700.0, 900.0])
+        self.assertEqual(p2["at"], [700.0, 900.0])
+        self.assertTrue(dup["verified"] and dup["pasted_strokes"] == 12 and dup["method"] == "clipboard")
+        calls = [r for r in self.seen if r["op"] == "selection"]
+        at = [i for i, r in enumerate(calls) if r.get("at") == [550.0, 275.0]]
+        self.assertEqual(len(at), 1)
+        self.assertEqual([r["action"] for r in calls[at[0] - 2:at[0] + 1]], ["select", "copy", "paste"])
+        self.assertIn("color: #6e6e6e;", sty["style"])
+        self.assertIn("-myscript-pen-width: 0.8;", sty["style"])
+        self.assertTrue(conv["converted"] and conv["state"] == "digital-edit")
+
+    def test_move_of_part_of_a_group_goes_through_the_clipboard(self):
+        self.partial = True
+        session = cli.Session(screenshot=None)
+        moved = cli.cmd_move(session, ["--box", "100,200,300,150", "--dy", "400"])
+        actions = [r["action"] for r in self.seen if r["op"] == "selection"]
+        self.assertEqual(actions, ["move", "select", "copy", "delete", "paste", "clear"])
+        self.assertEqual(self.seen[-2]["at"], [250.0, 675.0])
+        self.assertEqual((moved["method"], moved["deleted_strokes"], moved["pasted_strokes"], moved["verified"]),
+                         ("clipboard", 12, 12, True))
+        with self.assertRaises(cli.UsageError):
+            cli.cmd_move(session, ["--box", "100,200,300,150", "--dy", "4000"])
+
+    def test_selection_usage_validation(self):
+        session = cli.Session(screenshot=None)
+        for fn, args in (
+            (cli.cmd_select, []),
+            (cli.cmd_select, ["--box", "10,10,100,100", "--all"]),
+            (cli.cmd_select, ["--current", "--layer", "1"]),
+            (cli.cmd_move, ["--box", "10,10,100,100"]),
+            (cli.cmd_resize, ["--all"]),
+            (cli.cmd_paste, []),
+            (cli.cmd_restyle, ["--all"]),
+            (cli.cmd_convert, ["--all", "--state", "bogus"]),
+        ):
+            with self.assertRaises(cli.UsageError, msg=f"{fn.__name__} {args}"):
+                fn(session, args)
+
+
+
+class NotebookCommandTests(unittest.TestCase):
+    """page clear/delete/insert, read, menu, close and save against a fake bridge."""
+
+    def setUp(self):
+        self.saved = (bridge.call, bridge.status, cli.time.sleep)
+        cli.time.sleep = lambda seconds: None
+        test = self
+
+        class Fake(FakeBridge):
+            def __init__(self):
+                super().__init__()
+                self.page, self.pages, self.open = 2, 5, True
+                self.ink_by_page = {1: 4, 2: 7, 3: 0, 4: 2, 5: 0}
+
+            def status(self):
+                out = super().status()
+                out.update({"notebook": self.open, "page_number": self.page, "page_count": self.pages,
+                            "ink_strokes": self.ink_by_page.get(self.page, 0), "file": "created-empty"})
+                return out
+
+            def call(self, request, timeout=30.0):
+                self.requests.append(request)
+                op, action = request["op"], request.get("action")
+                reply = {"ok": True}
+                if op == "page" and action in ("clear", "delete"):
+                    test.assertIs(request.get("confirm"), True)
+                    reply.update({"from": self.page, "ink_before": self.ink_by_page[self.page],
+                                  "backup": "/mnt/onboard/.kobo/backup.nebo"})
+                    self.ink_by_page[self.page] = 0
+                elif op == "page" and action == "move":
+                    reply.update({"from": self.page, "to": request["to"]})
+                    self.page = request["to"]
+                elif op == "page":
+                    reply.update({"from": self.page, "to": request["to"]})
+                    self.page = request["to"]
+                elif op == "read" and request["what"] == "strokes":
+                    reply.update({"stroke_total": 7, "points_format": "x0,y0,...",
+                                  "strokes": [{"index": 0, "samples": 9, "box": [10, 20, 30, 40],
+                                               "points": [10, 20, 40, 60]}]})
+                elif op == "read":
+                    reply["content"] = '{"type":"Raw Content"}' if request["what"] == "jiix" else "hello"
+                elif op == "close":
+                    self.open = False
+                reply["status"] = self.status()
+                return reply
+
+        self.fake = Fake()
+        bridge.call, bridge.status = self.fake.call, self.fake.status
+
+    def tearDown(self):
+        bridge.call, bridge.status, cli.time.sleep = self.saved
+
+    def test_clear_and_delete_are_dry_runs_without_commit(self):
+        session = cli.Session(screenshot=None)
+        for action in ("clear", "delete"):
+            result = cli.cmd_page(session, [action])
+            self.assertFalse(result["committed"])
+        self.assertFalse([r for r in self.fake.requests if r["op"] == "page"])
+        done = cli.cmd_page(session, ["clear", "--commit"])
+        self.assertTrue(done["committed"])
+        self.assertEqual((done["page"], done["strokes_before"]), (2, 7))
+        self.assertTrue(done["backup"])
+        with self.assertRaises(cli.UsageError):
+            cli.cmd_page(session, ["delete", "3", "--commit"])
+
+    def test_insert_moves_the_blank_last_page(self):
+        session = cli.Session(screenshot=None)
+        result = cli.cmd_page(session, ["insert", "2"])
+        self.assertEqual(result["page"], 2)
+        pages = [r for r in self.fake.requests if r["op"] == "page"]
+        self.assertEqual(pages, [{"op": "page", "to": 5}, {"op": "page", "action": "move", "to": 2}])
+
+    def test_insert_refuses_when_the_last_page_has_ink(self):
+        self.fake.ink_by_page[5] = 3
+        with self.assertRaises(bridge.BridgeError) as caught:
+            cli.cmd_page(cli.Session(screenshot=None), ["insert", "2"])
+        self.assertEqual(caught.exception.error, "last-page-not-blank")
+        self.assertFalse([r for r in self.fake.requests if r.get("action") == "move"])
+
+    def test_read_strokes_text_and_jiix(self):
+        session = cli.Session(screenshot=None)
+        strokes = cli.cmd_read(session, ["strokes", "--detail", "2", "--box", "0,0,100,100"])
+        self.assertEqual(self.fake.requests[-1],
+                         {"op": "read", "what": "strokes", "detail": 2, "box": [0, 0, 100, 100]})
+        self.assertEqual((strokes["stroke_total"], len(strokes["strokes"])), (7, 1))
+        self.assertEqual(cli.cmd_read(session, ["text"])["content"], "hello")
+        self.assertEqual(cli.cmd_read(session, ["jiix", "--with-strokes"])["content"], {"type": "Raw Content"})
+        self.assertIs(self.fake.requests[-1]["strokes"], True)
+        with self.assertRaises(cli.UsageError):
+            cli.cmd_read(session, ["pdf"])
+
+    def test_menu_and_close(self):
+        session = cli.Session(screenshot=None)
+        cli.cmd_menu(session, ["hide"])
+        self.assertEqual(self.fake.requests[-1], {"op": "menu", "show": False})
+        with self.assertRaises(cli.UsageError):
+            cli.cmd_menu(session, ["toggle"])
+        closed = cli.cmd_close(session, [])
+        self.assertTrue(closed["closed"])
+        self.assertEqual(closed["file"], "created-empty")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,10 +7,26 @@
     kobo-touch ink tool NAME               switch the notebook tool (pen types, erasers, lasso)
     kobo-touch ink page [next|prev|N]      show or turn the page (no swiping)
     kobo-touch ink layer [list|add|select N]   the page's layers; new ink goes to the active one
+    kobo-touch ink select [SELECTOR]       inspect strokes/bbox programmatically (--show / --clear)
+    kobo-touch ink move [SELECTOR] --dx DX --dy DY | --to X,Y | --center-to X,Y
+                                           (part of a page's ink is moved through the clipboard: exact, styles kept)
+    kobo-touch ink resize [SELECTOR] --scale S | --sx SX --sy SY | --to-box X,Y,W,H [--rotate DEG]
+    kobo-touch ink delete [SELECTOR]       instant delete of box/polygon/circle/layer/--all
+    kobo-touch ink copy [SELECTOR]         copy selection to clipboard (persists across pages)
+    kobo-touch ink paste --at X,Y          paste clipboard at screen pixels (X,Y)
+    kobo-touch ink duplicate [SELECTOR]    same-size copy on this page (--dx/--dy, --to or --center-to)
+    kobo-touch ink restyle [SELECTOR]      change stroke shade/color/width (--shade/--color/--width-mm/--style)
+    kobo-touch ink convert [SELECTOR]      convert selected ink (--state digital-edit|digital-publish|handwriting)
     kobo-touch notebook add-image IMAGE    composite an image over the current page's background
                                            (keeps template; current page only unless --apply-to-new-pages)
     kobo-touch notebook background ID|list change the notebook template (this page + new pages)
                                            (also: notebook page, notebook layer)
+    kobo-touch notebook read strokes       every stroke: box + points (--detail N, --box, --out FILE)
+    kobo-touch notebook read text|jiix|html|svg   recognised text / structured content, as the page type allows
+    kobo-touch notebook page duplicate | move N | insert N | clear | delete   (clear/delete need --commit)
+    kobo-touch notebook save | close       write the file now / save and leave the notebook
+    kobo-touch notebook menu show|hide     the toolbar, without a tap
+    kobo-touch notebook list               notebook files on the Kobo
     kobo-touch ink undo --last             remove the last committed drawing (verified)
     kobo-touch ink undo [N]                N plain history steps (also undoes the user's own strokes)
     kobo-touch ink redo [N]
@@ -35,6 +51,14 @@ Text (write):
     --font sans|script|cursive|serif|bold                  --align left|center|right
 Raw strokes:
     --tool NAME       any pen, or eraser-object | eraser-brush | lasso
+Programmatic selection (select/move/resize/delete/copy/duplicate/restyle/convert; no UI lasso):
+    --box X,Y,W,H|safe   select strokes in rectangle (screen pixels or mm/cm/in)
+    --polygon X0,Y0,...  select strokes in polygon (flat pairs or JSON [[x,y],...])
+    --circle CX,CY,R     select strokes in circle
+    --layer N            select whole layer N, or intersect with --box/--polygon/--circle
+    --all                select every stroke on the showing page
+    --current            use the notebook's current UI selection
+    --no-adjust          do not expand partial strokes to whole stroke boundaries
 Output:
     --preview FILE    where to save the preview / result image
     --commit          actually ink it (without this nothing touches the Kobo's page)
@@ -47,6 +71,7 @@ Every command prints one JSON object. See docs/INK.md for the agent guide.
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -109,6 +134,7 @@ def describe(status):
         "page_number": status.get("page_number") or status.get("page_label", ""),
         "page_count": status.get("page_count"),
         "strokes_on_page": status.get("ink_strokes"),
+        "notebook_file_present": status.get("file_present"),
         "background": status.get("background"),
         "notebook_template": status.get("notebook_template"),
         "notebook_file": status.get("file", ""),
@@ -119,6 +145,7 @@ def describe(status):
                         "shade": status.get("highlighter", {}).get("color_index")},
         "eraser_type": TOOL_NAMES.get(status.get("eraser_tool"), str(status.get("eraser_tool"))),
         "lasso_available": bool(status.get("lasso_available")),
+        "programmatic_selection": bool((status.get("can") or {}).get("selection")),
         "menu_open": bool(status.get("menu_open")),
         "busy": bool(status.get("busy")),
     })
@@ -546,8 +573,32 @@ HINTS = {
     "image-failed": "The Kobo could not composite or apply that image; the detail says why.",
     "bad-image": "Check the image file, --box (inside 1404x1872), --fit and --blend options.",
     "upload-failed": "The image did not reach the Kobo intact; try again.",
+    "confirm-required": "This removes content; repeat with --commit.",
+    "last-page": "A notebook keeps at least one page; clear it instead.",
+    "last-page-not-blank": "The notebook's last page is not blank, so there is no spare page to insert.",
+    "page-failed": "The notebook refused the page change; the detail says why.",
+    "read-failed": "The notebook engine could not export this page; the detail says why.",
+    "too-large": "The export is larger than 1 MiB; read strokes with --box, or jiix without --with-strokes.",
+    "storage-unmounted": "The Kobo's storage is connected to a computer; eject it first.",
+    "nothing-pasted": "Nothing was added to the page: the clipboard was empty, or the copy took nothing.",
+    "transform-noop": "The notebook accepted the request but nothing moved.",
+    "partial-group": "The notebook moves whole ink groups (ink drawn together). The selection covers only "
+                     "part of a group, so the move was undone. Select the whole group ('notebook read jiix' "
+                     "lists groups), or delete and redraw the part.",
+    "save-failed": "The notebook could not be saved. If 'notebook_file_present' is false the file was left "
+                   "as NAME.nebo~: stop, leave the notebook, and rename it back over SSH.",
     "engine-busy": "The notebook is still processing earlier ink. Wait a few seconds and run the command again.",
     "no-lasso": "This notebook has no lasso tool (older notebook format).",
+    "empty-selection": "No strokes matched that box/polygon/circle/layer. Check coordinates with 'ink select'.",
+    "bad-selector": "Specify --box X,Y,W,H, --polygon ..., --circle CX,CY,R, --layer N, --all, or --current.",
+    "bad-transform": "Check --dx/--dy, --to, --center-to, --scale/--sx/--sy, --to-box, --rotate, and --anchor.",
+    "transform-failed": "The notebook backend refused the transform; check coordinates and scale.",
+    "erase-failed": "The notebook could not erase that selection.",
+    "copy-failed": "The notebook could not copy that selection.",
+    "paste-failed": "Clipboard is empty, or this notebook backend does not support paste (use 'ink duplicate' on the same page).",
+    "duplicate-failed": "The notebook could not duplicate that selection.",
+    "style-failed": "The notebook could not apply that style CSS to the selection.",
+    "convert-failed": "The notebook could not convert that selection (nothing convertible or unsupported part type).",
 }
 
 
@@ -929,10 +980,33 @@ def cmd_history(session, argv, undo):
 
 
 def cmd_page(session, argv):
-    """ink page [next|prev|N]: show or change the page that is showing."""
-    opts = Options(argv, (), ("--preview",))
+    """ink page [next|prev|N | duplicate | move N | insert N | clear | delete]: the showing page."""
+    opts = Options(argv, ("--commit",), ("--preview",))
     if not opts.positional:
         return {"command": "page", "state": describe(session.status())}
+    if opts.positional[0] in ("clear", "delete"):
+        return page_destroy(session, opts)
+    if opts.positional[0] == "insert":
+        return page_insert(session, opts)
+    if opts.positional[0] in ("duplicate", "move"):
+        action = opts.positional[0]
+        request = {"op": "page", "action": action}
+        if action == "move":
+            if len(opts.positional) != 2 or not opts.positional[1].isdigit() or int(opts.positional[1]) < 1:
+                raise UsageError("page move wants the new page number, e.g. 'page move 3'")
+            request["to"] = int(opts.positional[1])
+        elif len(opts.positional) != 1:
+            raise UsageError("page duplicate takes no argument")
+        wait_idle()
+        reply = bridge.call(request, timeout=180)
+        result = {"command": "page", "ok": True, "action": action, "from": reply.get("from"),
+                  "to": reply.get("to"), "state": describe(reply["status"]),
+                  "backup": "The plugin saved a backup of the notebook before changing it."}
+        time.sleep(0.8)
+        out = opts.get("--preview") or default_path("page.png")
+        if session.capture(out):
+            result["screenshot"] = out
+        return result
     if len(opts.positional) != 1:
         raise UsageError("page wants next, prev or a page number")
     word = opts.positional[0]
@@ -953,17 +1027,208 @@ def cmd_page(session, argv):
     return result
 
 
-def cmd_layer(session, argv):
-    """ink layer [list|add|select N]: the showing page's layers."""
+def page_destroy(session, opts):
+    """page clear | page delete: dry run unless --commit; the plugin backs the notebook up first."""
+    action = opts.positional[0]
+    if len(opts.positional) != 1:
+        raise UsageError(f"page {action} takes no argument; it acts on the showing page")
+    wait_idle()
+    if "--commit" not in opts.flags:
+        state = describe(session.status(refresh=True))
+        what = ("removes this page and everything on it" if action == "delete"
+                else "erases everything on this page (all layers)")
+        return {"command": "page", "ok": True, "action": action, "committed": False, "state": state,
+                "note": f"Nothing was changed. 'page {action}' {what}. Repeat with --commit to do it."}
+    reply = bridge.call({"op": "page", "action": action, "confirm": True}, timeout=180)
+    if action == "clear":
+        # The plugin does not save right after a clear; save once the engine has settled.
+        wait_idle()
+        reply["status"] = bridge.call({"op": "save"}, timeout=120)["status"]
+    result = {"command": "page", "ok": True, "action": action, "committed": True,
+              "page": reply.get("from"), "strokes_before": reply.get("ink_before"),
+              "backup": reply.get("backup"), "state": describe(reply["status"])}
+    time.sleep(0.8)
+    out = opts.get("--preview") or default_path("page.png")
+    if session.capture(out):
+        result["screenshot"] = out
+    return result
+
+
+def page_insert(session, opts):
+    """page insert N: move the notebook's blank last page to position N.
+
+    The Kobo keeps one blank page at the end and adds another when it is used,
+    so a new page is that blank one moved into place."""
+    if len(opts.positional) != 2 or not opts.positional[1].isdigit() or int(opts.positional[1]) < 1:
+        raise UsageError("page insert wants the position of the new page, e.g. 'page insert 3'")
+    target = int(opts.positional[1])
+    wait_idle()
+    status = session.status(refresh=True)
+    count = status.get("page_count")
+    if not count or target > count:
+        raise bridge.BridgeError("no-such-page", f"{target} of {count}")
+    reply = bridge.call({"op": "page", "to": count})
+    wait_idle()
+    last = reply["status"]
+    if last.get("ink_strokes") != 0:
+        raise bridge.BridgeError("last-page-not-blank",
+                                 f"page {count} has {last.get('ink_strokes')} strokes", reply)
+    if target != count:
+        reply = bridge.call({"op": "page", "action": "move", "to": target}, timeout=180)
+    result = {"command": "page", "ok": True, "action": "insert", "page": target,
+              "state": describe(reply["status"])}
+    time.sleep(0.8)
+    out = opts.get("--preview") or default_path("page.png")
+    if session.capture(out):
+        result["screenshot"] = out
+    return result
+
+
+def cmd_read(session, argv):
+    """notebook read [strokes|text|jiix]: the showing page's content, straight from the engine."""
+    opts = Options(argv, ("--with-strokes",), ("--detail", "--box", "--out"))
+    what = opts.positional[0] if opts.positional else "strokes"
+    if what not in ("strokes", "text", "jiix", "html", "svg") or len(opts.positional) > 1:
+        raise UsageError("read wants strokes, text, jiix, html or svg")
+    request = {"op": "read", "what": what}
+    if what == "strokes":
+        if opts.get("--detail") is not None:
+            if not opts.get("--detail").isdigit() or int(opts.get("--detail")) > 256:
+                raise UsageError("--detail wants 0..256 points per stroke")
+            request["detail"] = int(opts.get("--detail"))
+        if opts.get("--box"):
+            request["box"] = list(parse_box(opts.get("--box")))
+    elif "--with-strokes" in opts.flags:
+        if what != "jiix":
+            raise UsageError("--with-strokes applies to 'read jiix'")
+        request["strokes"] = True
+    wait_idle()
+    reply = bridge.call(request, timeout=180)
+    result = {"command": "read", "ok": True, "what": what,
+              "page": reply["status"].get("page_number")}
+    if what == "strokes":
+        payload = {"stroke_total": reply.get("stroke_total"), "strokes": reply.get("strokes", []),
+                   "points_format": reply.get("points_format")}
+        for key in ("strokes_truncated", "points_truncated", "strokes_unreadable"):
+            if reply.get(key):
+                payload[key] = reply[key]
+        text = json.dumps(payload)
+    else:
+        text = reply.get("content", "")
+    out = opts.get("--out")
+    if out:
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(text)
+        result["file"] = out
+        result["bytes"] = len(text.encode("utf-8"))
+        if what == "strokes":
+            result["stroke_total"] = reply.get("stroke_total")
+            result["returned"] = len(reply.get("strokes", []))
+    elif what == "strokes":
+        result.update(payload)
+    elif what == "jiix":
+        try:
+            result["content"] = json.loads(text) if text else None
+        except ValueError:
+            result["content"] = text
+    else:
+        result["content"] = text
+    return result
+
+
+def cmd_menu(session, argv):
+    """notebook menu show|hide: the notebook's toolbar and page scrubber, without a tap."""
     opts = Options(argv, (), ())
+    if len(opts.positional) != 1 or opts.positional[0] not in ("show", "hide"):
+        raise UsageError("menu wants show or hide")
+    reply = bridge.call({"op": "menu", "show": opts.positional[0] == "show"})
+    return {"command": "menu", "ok": True, "menu": opts.positional[0], "state": describe(reply["status"])}
+
+
+def cmd_close(session, argv):
+    """notebook close: save the open notebook and leave it, as its Back button does."""
+    Options(argv, (), ())
+    wait_idle()
+    reply = bridge.call({"op": "close"}, timeout=120)
+    name = reply["status"].get("file")
+    deadline = time.time() + 15
+    state = reply["status"]
+    while time.time() < deadline:
+        time.sleep(0.5)
+        state = bridge.status()
+        if not state.get("notebook"):
+            return {"command": "close", "ok": True, "closed": True, "file": name}
+    return {"command": "close", "ok": False, "error": "still-open", "file": name,
+            "hint": "The notebook is still showing; take a screenshot to see why."}
+
+
+NOTEBOOK_ROOTS = ("/mnt/onboard/My Notebooks", "/mnt/onboard/.kobo/bench-src")
+
+
+def cmd_list(session, argv):
+    """notebook list: the notebook files on the Kobo (read-only; opens nothing)."""
+    Options(argv, (), ())
+    script = "grep -q ' /mnt/onboard ' /proc/mounts || { echo UNMOUNTED; exit 0; }\n"
+    for root in NOTEBOOK_ROOTS:
+        script += f"[ -d '{root}' ] && find '{root}' -name '*.nebo' -exec ls -ln {{}} \\;\n"
+    script += "true\n"
+    done = subprocess.run(bridge.ssh_command(), input=script.encode(), capture_output=True, timeout=60)
+    if done.returncode:
+        raise bridge.BridgeError("ssh-failed", done.stderr.decode(errors="replace").strip())
+    text = done.stdout.decode(errors="replace")
+    if "UNMOUNTED" in text:
+        raise bridge.BridgeError("storage-unmounted", "the Kobo is in USB-drive mode")
+    notebooks = []
+    for line in text.splitlines():
+        parts = line.split(None, 8)
+        if len(parts) == 9 and parts[8].endswith(".nebo"):
+            path = parts[8]
+            notebooks.append({"name": os.path.basename(path)[:-5], "path": path, "bytes": int(parts[4]),
+                              "modified": " ".join(parts[5:8])})
+    notebooks.sort(key=lambda entry: entry["path"])
+    result = {"command": "list", "ok": True, "notebooks": notebooks}
+    try:
+        result["open"] = bridge.status().get("file") or None
+    except bridge.BridgeError:
+        pass
+    return result
+
+
+def cmd_layer(session, argv):
+    """ink layer [list|add|select N|rename N NAME|delete N --commit]: the showing page's layers."""
+    opts = Options(argv, ("--commit",), ())
     action = opts.positional[0] if opts.positional else "list"
     request = {"op": "layer", "action": action}
-    if action == "select":
+    if action == "rename":
+        if len(opts.positional) < 3 or not opts.positional[1].isdigit():
+            raise UsageError("layer rename wants a layer number and a name")
+        request["layer"] = int(opts.positional[1])
+        request["name"] = " ".join(opts.positional[2:])
+    elif action == "delete":
+        if len(opts.positional) != 2 or not opts.positional[1].isdigit():
+            raise UsageError("layer delete wants the number of the active layer")
+        number = int(opts.positional[1])
+        if "--commit" not in opts.flags:
+            wait_idle()
+            reply = bridge.call({"op": "layer", "action": "list"}, timeout=120)
+            count = None
+            try:
+                count = bridge.call({"op": "selection", "action": "select", "layer": number},
+                                    timeout=60).get("stroke_count")
+            except bridge.BridgeError:
+                pass
+            return {"command": "layer", "ok": True, "action": "delete", "committed": False,
+                    "layer": number, "active": reply.get("active"), "strokes_on_layer": count,
+                    "note": "Nothing was deleted. Deleting removes the layer and all ink on it; "
+                            "select the layer, then repeat with --commit."}
+        request["layer"] = number
+        request["confirm"] = True
+    elif action == "select":
         if len(opts.positional) != 2 or not opts.positional[1].isdigit():
             raise UsageError("layer select wants a layer number (1 is the bottom layer)")
         request["layer"] = int(opts.positional[1])
     elif action not in ("list", "add") or len(opts.positional) > 1:
-        raise UsageError("layer wants list, add or select N")
+        raise UsageError("layer wants list, add, select N, rename N NAME or delete N")
     wait_idle()
     reply = bridge.call(request, timeout=120)
     result = {"command": "layer", "ok": True, "action": action,
@@ -971,9 +1236,19 @@ def cmd_layer(session, argv):
                          for entry in reply.get("layers", [])],
               "active": reply.get("active"),
               "note": "New ink (yours and the owner's) goes to the active layer. Layers belong to one page."}
-    if action == "add":
-        result["backup"] = "The plugin saved a backup of the notebook before adding the layer."
+    if action in ("add", "delete"):
+        result["backup"] = "The plugin saved a backup of the notebook before changing the layers."
+    if action == "delete":
+        result["committed"] = True
     return result
+
+
+def cmd_save(session, argv):
+    """notebook save: write the open notebook to its file now."""
+    Options(argv, (), ())
+    wait_idle()
+    reply = bridge.call({"op": "save"}, timeout=120)
+    return {"command": "save", "ok": True, "file": reply["status"].get("file")}
 
 
 FITS = ("contain", "cover", "stretch")
@@ -1145,6 +1420,358 @@ def cmd_add_image(session, argv):
     return result
 
 
+def parse_point(text, what):
+    parts = [p for p in str(text).split(",") if p.strip()]
+    if len(parts) != 2:
+        raise UsageError(f"{what} wants X,Y")
+    return [round(length(parts[0]), 2), round(length(parts[1]), 2)]
+
+
+def parse_polygon(text):
+    raw = str(text).strip()
+    if raw.startswith("[") or raw == "-" or os.path.isfile(raw):
+        data = json.loads(read_source(raw) if not raw.startswith("[") else raw)
+        if isinstance(data, list) and data and isinstance(data[0], (list, tuple)):
+            pts = [[round(length(p[0]), 2), round(length(p[1]), 2)] for p in data]
+        elif isinstance(data, list) and len(data) >= 6 and len(data) % 2 == 0:
+            pts = [[round(length(data[i]), 2), round(length(data[i + 1]), 2)]
+                   for i in range(0, len(data), 2)]
+        else:
+            raise UsageError("--polygon JSON wants [[x,y], ...] with at least 3 vertices")
+    else:
+        tokens = [t for t in raw.replace(";", ",").replace(" ", ",").split(",") if t.strip()]
+        if len(tokens) < 6 or len(tokens) % 2 != 0:
+            raise UsageError("--polygon wants at least 3 X,Y pairs (e.g. 100,100,400,100,400,400)")
+        pts = [[round(length(tokens[i]), 2), round(length(tokens[i + 1]), 2)]
+               for i in range(0, len(tokens), 2)]
+    if len(pts) < 3:
+        raise UsageError("--polygon needs at least 3 vertices")
+    return pts
+
+
+def parse_circle(text):
+    parts = [p for p in str(text).split(",") if p.strip()]
+    if len(parts) != 3:
+        raise UsageError("--circle wants CX,CY,R")
+    cx, cy, r = (round(length(p), 2) for p in parts)
+    if r <= 0:
+        raise UsageError("--circle radius must be positive")
+    return [cx, cy, r]
+
+
+SELECTOR_FLAGS = ("--all", "--current", "--no-adjust")
+SELECTOR_VALUES = ("--box", "--polygon", "--circle", "--layer", "--adjust-threshold", "--preview")
+SHADE_HEX = ("#000000", "#3a3a3a", "#6e6e6e", "#9a9a9a", "#c4c4c4")
+ANCHOR_NAMES = ("center", "top-left", "top-right", "bottom-left", "bottom-right")
+
+
+def add_selector(request, opts):
+    if "--current" in opts.flags:
+        request["current"] = True
+    if "--all" in opts.flags:
+        request["all"] = True
+    if opts.get("--box"):
+        raw = opts.get("--box").strip()
+        box = SAFE_BOX if raw.lower() == "safe" else parse_box(raw, "--box")
+        if box[2] <= 0 or box[3] <= 0:
+            raise UsageError("--box width and height must be positive")
+        request["box"] = [round(v, 2) for v in box]
+    if opts.get("--polygon"):
+        request["polygon"] = parse_polygon(opts.get("--polygon"))
+    if opts.get("--circle"):
+        request["circle"] = parse_circle(opts.get("--circle"))
+    if opts.get("--layer"):
+        raw = opts.get("--layer").strip()
+        if not raw.isdigit() or int(raw) < 1:
+            raise UsageError("--layer wants a 1-based layer number")
+        request["layer"] = int(raw)
+    if "--no-adjust" in opts.flags:
+        request["adjust_strokes"] = False
+    if opts.get("--adjust-threshold") is not None:
+        t = float(opts.get("--adjust-threshold"))
+        if not 0.0 <= t <= 1.0:
+            raise UsageError("--adjust-threshold must be between 0 and 1")
+        request["adjust_threshold"] = t
+
+    has_current = bool(request.get("current"))
+    geom = sum(1 for k in ("box", "polygon", "circle", "all") if k in request)
+    if has_current and (geom > 0 or "layer" in request):
+        raise UsageError("--current cannot be combined with --box, --polygon, --circle, --layer, or --all")
+    if geom > 1:
+        raise UsageError("give at most one of --box, --polygon, --circle, or --all")
+    if not has_current and geom == 0 and "layer" not in request:
+        raise UsageError("specify --box, --polygon, --circle, --layer, --all, or --current")
+
+
+def add_transform_options(request, opts, require_any=True, allow_scale=True):
+    added = False
+    if opts.get("--to") and opts.get("--center-to"):
+        raise UsageError("give at most one of --to or --center-to")
+    if opts.get("--to"):
+        request["to"] = parse_point(opts.get("--to"), "--to")
+        added = True
+    elif opts.get("--center-to"):
+        request["center_to"] = parse_point(opts.get("--center-to"), "--center-to")
+        added = True
+    else:
+        if opts.get("--dx") is not None:
+            request["dx"] = round(length(opts.get("--dx")), 2)
+            added = True
+        if opts.get("--dy") is not None:
+            request["dy"] = round(length(opts.get("--dy")), 2)
+            added = True
+
+    if allow_scale:
+        if opts.get("--to-box"):
+            box = parse_box(opts.get("--to-box"), "--to-box")
+            if box[2] <= 0 or box[3] <= 0:
+                raise UsageError("--to-box width and height must be positive")
+            request["to_box"] = [round(v, 2) for v in box]
+            request["keep_aspect"] = "--stretch" not in opts.flags
+            added = True
+        if opts.get("--scale") is not None:
+            request["scale"] = float(opts.get("--scale"))
+            added = True
+        if opts.get("--sx") is not None:
+            request["sx"] = float(opts.get("--sx"))
+            added = True
+        if opts.get("--sy") is not None:
+            request["sy"] = float(opts.get("--sy"))
+            added = True
+        if opts.get("--rotate") is not None:
+            request["rotate"] = float(opts.get("--rotate"))
+            added = True
+        if opts.get("--anchor") is not None:
+            raw = opts.get("--anchor").strip().lower()
+            if raw in ANCHOR_NAMES:
+                request["anchor"] = raw
+            else:
+                request["anchor"] = parse_point(raw, "--anchor")
+    if require_any and not added:
+        raise UsageError("specify transform parameters (--dx/--dy, --to, --center-to, --scale, --sx/--sy, --to-box, or --rotate)")
+
+
+def run_selection_op(session, command, request, opts):
+    wait_idle()
+    reply = bridge.call(request, timeout=60)
+    result = {"command": command, "ok": True}
+    for key in ("action", "empty", "stroke_count", "box", "box_before", "box_after",
+                "shown", "cleared", "deleted", "copied", "pasted", "duplicated",
+                "pasted_strokes", "restyled", "style", "converted", "state",
+                "at", "method", "ink_before", "ink_after"):
+        if key in reply:
+            result[key] = reply[key]
+    out = opts.get("--preview")
+    if out:
+        time.sleep(0.4)
+        if session.capture(out):
+            result["screenshot"] = out
+    return result
+
+
+def cmd_select(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS + ("--show", "--clear"), SELECTOR_VALUES)
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    if "--clear" in opts.flags:
+        return run_selection_op(session, "select", {"op": "selection", "action": "clear"}, opts)
+    request = {"op": "selection", "action": "select"}
+    add_selector(request, opts)
+    if "--show" in opts.flags:
+        request["show"] = True
+    return run_selection_op(session, "select", request, opts)
+
+
+def relocate(session, opts, command, keep_original):
+    """Copy the selected strokes, optionally delete the originals, and paste at the new place.
+
+    The notebook moves ink only as whole groups (on a Basic page, all of the page's ink), so a
+    move or copy of some strokes goes through its clipboard instead: exact strokes, styles kept."""
+    selector = {"op": "selection"}
+    add_selector(selector, opts)
+    wait_idle()
+    found = bridge.call(dict(selector, action="select"), timeout=60)
+    count = found.get("stroke_count") or 0
+    if found.get("empty") or count < 1:
+        raise bridge.BridgeError("empty-selection", "", found)
+    box = found.get("box") or {}
+    if not box or abs(box.get("width", 0)) > 20000 or abs(box.get("height", 0)) > 20000:
+        # "--all" has no finite box; take it from the strokes themselves.
+        strokes = bridge.call({"op": "read", "what": "strokes", "detail": 0}, timeout=180).get("strokes", [])
+        if not strokes:
+            raise bridge.BridgeError("empty-selection", "", found)
+        x0 = min(e["box"][0] for e in strokes)
+        y0 = min(e["box"][1] for e in strokes)
+        x1 = max(e["box"][0] + e["box"][2] for e in strokes)
+        y1 = max(e["box"][1] + e["box"][3] for e in strokes)
+        box = {"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0}
+    cx, cy = box["x"] + box["width"] / 2.0, box["y"] + box["height"] / 2.0
+    if opts.get("--to") and opts.get("--center-to"):
+        raise UsageError("give at most one of --to or --center-to")
+    if opts.get("--to"):
+        tx, ty = parse_point(opts.get("--to"), "--to")
+        tx, ty = tx + box["width"] / 2.0, ty + box["height"] / 2.0
+    elif opts.get("--center-to"):
+        tx, ty = parse_point(opts.get("--center-to"), "--center-to")
+    elif opts.get("--dx") is not None or opts.get("--dy") is not None:
+        tx = cx + (length(opts.get("--dx")) if opts.get("--dx") is not None else 0.0)
+        ty = cy + (length(opts.get("--dy")) if opts.get("--dy") is not None else 0.0)
+    else:
+        raise UsageError(f"{command} wants --dx/--dy, --to X,Y or --center-to X,Y")
+    page = session.page_rect()
+    left, top = tx - box["width"] / 2.0, ty - box["height"] / 2.0
+    if (left < page[0] or top < page[1] or left + box["width"] > page[2]
+            or top + box["height"] > page[3]):
+        raise UsageError(f"the {command} would put ink outside the page")
+    bridge.call(dict(selector, action="copy"), timeout=60)
+    result = {"command": command, "ok": True, "method": "clipboard", "stroke_count": count,
+              "box_before": {k: round(box[k], 1) for k in ("x", "y", "width", "height")}}
+    if not keep_original:
+        gone = bridge.call(dict(selector, action="delete"), timeout=60)
+        result["deleted_strokes"] = (gone.get("ink_before") or 0) - (gone.get("ink_after") or 0)
+    pasted = bridge.call({"op": "selection", "action": "paste", "at": [round(tx, 2), round(ty, 2)]}, timeout=60)
+    result["pasted_strokes"] = pasted.get("pasted_strokes")
+    try:
+        # The notebook leaves pasted ink selected; drop the selection frame.
+        bridge.call({"op": "selection", "action": "clear"}, timeout=30)
+    except bridge.BridgeError:
+        pass
+    result["box_after"] = {"x": round(left, 1), "y": round(top, 1), "width": round(box["width"], 1),
+                           "height": round(box["height"], 1)}
+    result["verified"] = (result["pasted_strokes"] == count
+                          and (keep_original or result.get("deleted_strokes") == count))
+    result["ink_after"] = pasted.get("ink_after")
+    if not result["verified"]:
+        result["ok"] = False
+        result["error"] = "count-mismatch"
+        result["hint"] = ("The strokes copied, deleted and pasted do not match the selection; "
+                          "look at the page before doing more.")
+    out = opts.get("--preview")
+    if out:
+        time.sleep(0.4)
+        if session.capture(out):
+            result["screenshot"] = out
+    return result
+
+
+def cmd_move(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES + ("--dx", "--dy", "--to", "--center-to"))
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    request = {"op": "selection", "action": "move"}
+    add_selector(request, opts)
+    add_transform_options(request, opts, require_any=True, allow_scale=False)
+    try:
+        return run_selection_op(session, "move", request, opts)
+    except bridge.BridgeError as error:
+        # Only part of an ink group was selected (the plugin put the group back).
+        if error.error != "partial-group" or "NOT moved back" in str(error.detail) or request.get("current"):
+            raise
+    return relocate(session, opts, "move", keep_original=False)
+
+
+def cmd_resize(session, argv, command="resize"):
+    opts = Options(argv, SELECTOR_FLAGS + ("--stretch",),
+                   SELECTOR_VALUES + ("--scale", "--sx", "--sy", "--to-box", "--rotate",
+                                      "--anchor", "--dx", "--dy", "--to", "--center-to"))
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    request = {"op": "selection", "action": command}
+    add_selector(request, opts)
+    add_transform_options(request, opts, require_any=True, allow_scale=True)
+    return run_selection_op(session, command, request, opts)
+
+
+def cmd_delete(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS + ("--commit",), SELECTOR_VALUES)
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    request = {"op": "selection", "action": "delete"}
+    add_selector(request, opts)
+    if "--commit" not in opts.flags:
+        # Preview first: report what would go, delete nothing.
+        request["action"] = "select"
+        result = run_selection_op(session, "delete", request, opts)
+        result["committed"] = False
+        result["note"] = "Nothing was deleted. Repeat with --commit to delete these strokes."
+        return result
+    result = run_selection_op(session, "delete", request, opts)
+    result["committed"] = True
+    return result
+
+
+def cmd_copy(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES)
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    request = {"op": "selection", "action": "copy"}
+    add_selector(request, opts)
+    return run_selection_op(session, "copy", request, opts)
+
+
+def cmd_paste(session, argv):
+    opts = Options(argv, (), ("--at", "--preview"))
+    if opts.get("--at"):
+        if opts.positional:
+            raise UsageError("give either --at X,Y or positional coordinates, not both")
+        at = parse_point(opts.get("--at"), "--at")
+    elif len(opts.positional) == 1:
+        at = parse_point(opts.positional[0], "paste")
+    elif len(opts.positional) == 2:
+        at = [round(length(opts.positional[0]), 2), round(length(opts.positional[1]), 2)]
+    else:
+        raise UsageError("paste wants --at X,Y (or positional X Y)")
+    request = {"op": "selection", "action": "paste", "at": at}
+    return run_selection_op(session, "paste", request, opts)
+
+
+def cmd_duplicate(session, argv):
+    """ink duplicate SELECTOR --dx/--dy | --to | --center-to: a copy of the selected strokes, same size."""
+    opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES + ("--dx", "--dy", "--to", "--center-to"))
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    return relocate(session, opts, "duplicate", keep_original=True)
+
+
+def cmd_restyle(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES + ("--style", "--color", "--shade", "--width-mm"))
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    request = {"op": "selection", "action": "restyle"}
+    add_selector(request, opts)
+    parts = []
+    if opts.get("--style"):
+        parts.append(opts.get("--style").strip())
+    if opts.get("--shade") is not None:
+        raw = opts.get("--shade").strip()
+        if not raw.isdigit() or not 0 <= int(raw) <= 4:
+            raise UsageError("--shade must be 0..4 (0 black .. 4 lightest gray)")
+        parts.append(f"color: {SHADE_HEX[int(raw)]};")
+    if opts.get("--color"):
+        parts.append(f"color: {opts.get('--color').strip()};")
+    if opts.get("--width-mm") is not None:
+        w = float(opts.get("--width-mm"))
+        if w <= 0 or w > 25:
+            raise UsageError("--width-mm must be between 0 and 25")
+        parts.append(f"-myscript-pen-width: {w:.3g};")
+    if not parts:
+        raise UsageError("restyle requires --style CSS, --shade 0..4, --color #RRGGBB, or --width-mm MM")
+    request["style"] = " ".join(parts)
+    return run_selection_op(session, "restyle", request, opts)
+
+
+def cmd_convert(session, argv):
+    opts = Options(argv, SELECTOR_FLAGS, SELECTOR_VALUES + ("--state",))
+    if opts.positional:
+        raise UsageError(f"unexpected argument '{opts.positional[0]}'")
+    state = opts.get("--state", "digital-edit")
+    if state not in ("digital-edit", "digital-publish", "handwriting"):
+        raise UsageError("--state must be digital-edit, digital-publish, or handwriting")
+    request = {"op": "selection", "action": "convert", "state": state}
+    add_selector(request, opts)
+    return run_selection_op(session, "convert", request, opts)
+
+
 def cmd_bench(session, argv):
     """ink bench: draw a test pattern and measure how much lands, and how fast."""
     opts = Options(argv, ("--commit", "--force"), ("--strokes",))
@@ -1231,6 +1858,34 @@ def run(argv, screenshot=None):
             result = cmd_page(session, rest)
         elif command == "layer":
             result = cmd_layer(session, rest)
+        elif command == "select":
+            result = cmd_select(session, rest)
+        elif command == "move":
+            result = cmd_move(session, rest)
+        elif command in ("resize", "transform"):
+            result = cmd_resize(session, rest, command)
+        elif command in ("delete", "erase"):
+            result = cmd_delete(session, rest)
+        elif command == "copy":
+            result = cmd_copy(session, rest)
+        elif command == "paste":
+            result = cmd_paste(session, rest)
+        elif command == "duplicate":
+            result = cmd_duplicate(session, rest)
+        elif command == "restyle":
+            result = cmd_restyle(session, rest)
+        elif command == "convert":
+            result = cmd_convert(session, rest)
+        elif command == "save":
+            result = cmd_save(session, rest)
+        elif command == "read":
+            result = cmd_read(session, rest)
+        elif command == "menu":
+            result = cmd_menu(session, rest)
+        elif command == "close":
+            result = cmd_close(session, rest)
+        elif command == "list":
+            result = cmd_list(session, rest)
         elif command == "bench":
             result = cmd_bench(session, rest)
         elif command == "background":
