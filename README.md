@@ -72,7 +72,7 @@ from the framebuffer.
 ## Drawing on notebook pages (`kobo-touch ink`)
 
 With the [KoboNotebookPlus](https://github.com/MRoiban/KoboNotebookPlus) plugin
-installed (a build with agent bridge protocol 2), `kobo-touch ink` puts real ink on the notebook page that is open:
+installed (a build with agent bridge protocol 3), `kobo-touch ink` puts real ink on the notebook page that is open:
 SVG drawings, single-stroke text, or raw polylines, drawn with the Kobo's own
 pens. It can also select the eraser and the lasso and use them.
 
@@ -84,7 +84,8 @@ pens. It can also select the eraser and the lasso and use them.
 ./kobo-touch ink undo --last                            # removes the last drawing
 ./kobo-touch ink page next                              # turn the page (or: prev, a page number)
 ./kobo-touch ink layer add                              # new layer on top, made active
-./kobo-touch notebook background photo.jpg              # a full-resolution picture behind the page
+./kobo-touch notebook add-image photo.jpg               # composite an image over the current page's template
+./kobo-touch notebook background Ruled                  # change the notebook's template (this page + new pages)
 ```
 
 Every command prints JSON, previews by default, and can be undone.

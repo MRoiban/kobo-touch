@@ -7,8 +7,10 @@
     kobo-touch ink tool NAME               switch the notebook tool (pen types, erasers, lasso)
     kobo-touch ink page [next|prev|N]      show or turn the page (no swiping)
     kobo-touch ink layer [list|add|select N]   the page's layers; new ink goes to the active one
-    kobo-touch ink background IMAGE|ID     put a picture (PNG/JPEG) or a paper behind the showing page
-                                           (also: kobo-touch notebook background ..., notebook page, notebook layer)
+    kobo-touch notebook add-image IMAGE    composite an image over the current page's background
+                                           (keeps template; current page only unless --apply-to-new-pages)
+    kobo-touch notebook background ID|list change the notebook template (this page + new pages)
+                                           (also: notebook page, notebook layer)
     kobo-touch ink undo --last             remove the last committed drawing (verified)
     kobo-touch ink undo [N]                N plain history steps (also undoes the user's own strokes)
     kobo-touch ink redo [N]
@@ -108,6 +110,7 @@ def describe(status):
         "page_count": status.get("page_count"),
         "strokes_on_page": status.get("ink_strokes"),
         "background": status.get("background"),
+        "notebook_template": status.get("notebook_template"),
         "notebook_file": status.get("file", ""),
         "active_tool": TOOL_NAMES.get(status.get("active_tool"), str(status.get("active_tool"))),
         "pen": {"type": TOOL_NAMES.get(pen.get("tool"), str(pen.get("tool"))),
@@ -536,8 +539,12 @@ HINTS = {
     "layer-failed": "The notebook refused the layer change; the detail says why.",
     "unavailable": "The plugin on the Kobo does not offer this (older build, or unsupported firmware).",
     "unexpected-page-size": "The page is not where this tool expects it; nothing was drawn.",
-    "unknown-background": "No paper with that id is registered; 'notebook background list' shows them.",
-    "background-failed": "The Kobo could not use that image; the detail says why.",
+    "unknown-background": "No template with that id is registered; 'notebook background list' shows them.",
+    "background-failed": "The Kobo could not set that template; the detail says why.",
+    "bad-background": "Use 'notebook background' for templates only, and 'notebook add-image' for images.",
+    "unknown-image": "No stored page image with that id; pass the image file path to 'notebook add-image'.",
+    "image-failed": "The Kobo could not composite or apply that image; the detail says why.",
+    "bad-image": "Check the image file, --box (inside 1404x1872), --fit and --blend options.",
     "upload-failed": "The image did not reach the Kobo intact; try again.",
     "engine-busy": "The notebook is still processing earlier ink. Wait a few seconds and run the command again.",
     "no-lasso": "This notebook has no lasso tool (older notebook format).",
@@ -970,57 +977,167 @@ def cmd_layer(session, argv):
 
 
 FITS = ("contain", "cover", "stretch")
+BLENDS = ("over", "multiply")
 
 
 def cmd_background(session, argv):
-    """background [IMAGE|PAPER] [--fit contain|cover|stretch] | background list
+    """background [PAPER_ID|list] [--this-page-only]
 
-    Sets the paper of the showing page. An image (PNG or JPEG, any size up to
-    16 megapixels) becomes a full-resolution page background: the Kobo scales
-    it to 1404x1872 and stores it once, named after its content, so using the
-    same picture on more pages costs no second upload.
+    Changes the template background (built-in or custom paper, e.g. Ruled,
+    DotNarrow, None). By default this updates the notebook's defined template
+    so newly created pages use it too; pass --this-page-only to keep the
+    notebook's defined template unchanged.
+
+    To add a picture on top of the current template without replacing the
+    notebook's template, use 'notebook add-image'.
     """
-    opts = Options(argv, (), ("--fit", "--preview"))
-    fit = opts.get("--fit", "contain")
-    if fit not in FITS:
-        raise UsageError("--fit must be contain, cover or stretch")
+    opts = Options(argv, ("--this-page-only",), ("--preview",))
     if not opts.positional:
         return {"command": "background", "state": describe(session.status())}
     if len(opts.positional) != 1:
-        raise UsageError("background wants one image file, one paper id, or 'list'")
+        raise UsageError("background wants one template id (e.g. Ruled, DotNarrow, None) or 'list'")
     target = opts.positional[0]
     if target == "list":
-        papers = bridge.call({"op": "background", "action": "list"}).get("papers", [])
+        reply = bridge.call({"op": "background", "action": "list"})
+        papers = reply.get("templates")
+        if papers is None:
+            papers = [p for p in reply.get("papers", [])
+                      if not p.startswith("Agent_") and not p.startswith("Custom_Cover_")]
         return {"command": "background", "ok": True,
-                "pictures": [p for p in papers if p.startswith("Agent_")],
-                "papers": [p for p in papers if not p.startswith("Agent_") and not p.startswith("Custom_Cover_")],
-                "note": "Pass any of these ids to 'background' to put that paper on the showing page."}
+                "templates": papers,
+                "note": "Pass any template id (or 'None' for blank) to 'notebook background'. "
+                        "Use 'notebook add-image' to add a picture over the current background."}
+    if os.path.isfile(target) or os.sep in target or "." in target or target.startswith("Agent_"):
+        raise UsageError(
+            "background is for notebook templates only (e.g. Ruled, DotNarrow, None). "
+            f"To add an image over the current background, use: kobo-touch notebook add-image {target}")
     wait_idle()
-    uploaded = False
-    if os.path.isfile(target):
-        with open(target, "rb") as handle:
-            data = handle.read()
-        if len(data) > 24 * 1024 * 1024:
-            raise UsageError("the image is larger than 24 MB")
-        paper = "Agent_" + hashlib.sha1(data + b"|" + fit.encode()).hexdigest()[:12]
-        try:
-            reply = bridge.call({"op": "background", "id": paper}, timeout=120)
-        except bridge.BridgeError as error:
-            if error.error != "unknown-background":
-                raise
-            name = paper
-            bridge.upload(target, name)
-            reply = bridge.call({"op": "background", "id": paper, "image": name, "fit": fit}, timeout=180)
-            uploaded = True
-    else:
-        if os.sep in target or "." in target:
-            raise UsageError(f"no such image file: {target}")
-        reply = bridge.call({"op": "background", "id": target}, timeout=120)
-    result = {"command": "background", "ok": True, "background": reply.get("background"),
-              "previous": reply.get("previous"), "uploaded": uploaded,
+    propagate = "--this-page-only" not in opts.flags
+    reply = bridge.call({"op": "background", "id": target, "propagate": propagate}, timeout=120)
+    defined = reply.get("notebook_template") or reply["status"].get("notebook_template")
+    note = (f"Template changed to {target} for this page and future new pages."
+            if propagate else
+            f"Template changed to {target} on this page only. New pages will keep {defined or 'the notebook template'}.")
+    result = {"command": "background", "ok": True,
+              "background": reply.get("background"),
+              "previous": reply.get("previous"),
+              "notebook_template": defined,
+              "apply_to_new_pages": bool(reply.get("propagated", propagate)),
               "page": reply["status"].get("page_number"),
               "undo": f"kobo-touch notebook background {reply.get('previous')}",
-              "note": "Only this page changed. Ink stays on top of the picture."}
+              "note": note}
+    time.sleep(1.0)
+    out = opts.get("--preview") or default_path("page.png")
+    if session.capture(out):
+        result["screenshot"] = out
+    return result
+
+
+def parse_image_box(text):
+    if not text:
+        return (0, 0, PAGE_W, PAGE_H)
+    if str(text).strip().lower() == "safe":
+        return SAFE_BOX
+    x, y, w, h = (int(round(v)) for v in parse_box(text, "--box"))
+    if w < 1 or h < 1 or x < 0 or y < 0 or x + w > PAGE_W or y + h > PAGE_H:
+        raise UsageError(f"--box {x},{y},{w},{h} must lie inside the {PAGE_W}x{PAGE_H} page")
+    return (x, y, w, h)
+
+
+def cmd_add_image(session, argv):
+    """add-image IMAGE [--fit contain|cover|stretch] [--box X,Y,W,H|safe]
+                       [--blend over|multiply] [--replace] [--apply-to-new-pages]
+       add-image --clear | list
+
+    Composites an image (PNG or JPEG) over the showing page's background while
+    preserving the underlying template. By default this affects only the
+    showing page and does NOT change the notebook's template for newly created
+    pages; pass --apply-to-new-pages to make future new pages inherit it too.
+    """
+    opts = Options(argv, ("--apply-to-new-pages", "--replace", "--clear"),
+                   ("--fit", "--box", "--blend", "--preview"))
+    fit = opts.get("--fit", "contain")
+    if fit not in FITS:
+        raise UsageError("--fit must be contain, cover or stretch")
+    blend = opts.get("--blend", "over")
+    if blend not in BLENDS:
+        raise UsageError("--blend must be over or multiply")
+    if "--clear" in opts.flags:
+        if opts.positional:
+            raise UsageError("--clear does not take an image argument")
+        wait_idle()
+        reply = bridge.call({"op": "add_image", "action": "clear"}, timeout=120)
+        defined = reply.get("notebook_template") or reply["status"].get("notebook_template")
+        result = {"command": "add-image", "action": "clear", "ok": True,
+                  "background": reply.get("background"),
+                  "previous": reply.get("previous"),
+                  "notebook_template": defined,
+                  "page": reply["status"].get("page_number"),
+                  "note": f"Cleared page image and restored {reply.get('background')} on this page."}
+        time.sleep(1.0)
+        out = opts.get("--preview") or default_path("page.png")
+        if session.capture(out):
+            result["screenshot"] = out
+        return result
+    if not opts.positional:
+        raise UsageError("add-image wants an image file, 'list', or '--clear'")
+    if len(opts.positional) != 1:
+        raise UsageError("add-image wants one image file, 'list', or '--clear'")
+    target = opts.positional[0]
+    if target == "list":
+        reply = bridge.call({"op": "add_image", "action": "list"})
+        return {"command": "add-image", "ok": True,
+                "images": reply.get("images", [])}
+    if not os.path.isfile(target):
+        raise UsageError(f"no such image file: {target}")
+    box = parse_image_box(opts.get("--box"))
+    with open(target, "rb") as handle:
+        data = handle.read()
+    if len(data) > 24 * 1024 * 1024:
+        raise UsageError("the image is larger than 24 MB")
+    propagate = "--apply-to-new-pages" in opts.flags
+    replace = "--replace" in opts.flags
+    status = wait_idle()
+    base = (status.get("base_template") or status.get("notebook_template") or "None") if replace \
+        else (status.get("background") or "None")
+    key = f"|{base}|{fit}|{box[0]},{box[1]},{box[2]},{box[3]}|{blend}".encode()
+    image_id = "Agent_" + hashlib.sha1(data + key).hexdigest()[:12]
+    uploaded = False
+    try:
+        reply = bridge.call({"op": "add_image", "id": image_id, "propagate": propagate}, timeout=120)
+    except bridge.BridgeError as error:
+        if error.error != "unknown-image":
+            raise
+        bridge.upload(target, image_id)
+        reply = bridge.call({
+            "op": "add_image",
+            "id": image_id,
+            "image": image_id,
+            "fit": fit,
+            "box": list(box),
+            "blend": blend,
+            "replace": replace,
+            "propagate": propagate,
+        }, timeout=180)
+        uploaded = True
+    defined = reply.get("notebook_template") or reply["status"].get("notebook_template")
+    used_base = reply.get("base") or base
+    note = (f"Image added over {used_base} on this page and set for future new pages."
+            if propagate else
+            f"Image added over {used_base} on this page only. New pages will keep {defined or used_base}.")
+    result = {"command": "add-image", "ok": True,
+              "background": reply.get("background"),
+              "base": used_base,
+              "previous": reply.get("previous"),
+              "notebook_template": defined,
+              "apply_to_new_pages": bool(reply.get("propagated", propagate)),
+              "box": {"x": box[0], "y": box[1], "width": box[2], "height": box[3]},
+              "fit": fit,
+              "blend": blend,
+              "uploaded": uploaded,
+              "page": reply["status"].get("page_number"),
+              "undo": "kobo-touch notebook add-image --clear",
+              "note": note}
     time.sleep(1.0)
     out = opts.get("--preview") or default_path("page.png")
     if session.capture(out):
@@ -1118,6 +1235,8 @@ def run(argv, screenshot=None):
             result = cmd_bench(session, rest)
         elif command == "background":
             result = cmd_background(session, rest)
+        elif command == "add-image":
+            result = cmd_add_image(session, rest)
         elif command == "status":
             result = {"command": "status", "state": describe(session.status())}
         elif command == "cancel":

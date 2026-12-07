@@ -304,38 +304,115 @@ class CountedSendTests(unittest.TestCase):
             cli.Session(screenshot=None).page_rect()
         self.assertEqual(caught.exception.error, "unexpected-page-size")
 
-    def test_background_uploads_a_picture_only_when_the_kobo_lacks_it(self):
+    def test_add_image_composites_over_background_and_defaults_to_current_page_only(self):
         fake = self.install(FakeBridge())
-        stored, uploads = set(), []
+        stored, uploads, seen = set(), [], []
+        state = {"background": "DotNarrow", "notebook_template": "DotNarrow", "base_template": "DotNarrow"}
+
+        def status():
+            base = fake.status()
+            base.update(state)
+            return base
 
         def call(request, timeout=30.0):
-            if request["op"] == "background":
+            seen.append(request)
+            if request["op"] == "add_image":
+                if request.get("action") == "clear":
+                    prev = state["background"]
+                    state["background"] = state["base_template"]
+                    return {"ok": True, "previous": prev, "background": state["background"],
+                            "notebook_template": state["notebook_template"], "propagated": False,
+                            "status": status()}
+                if request.get("action") == "list":
+                    return {"ok": True, "images": sorted(stored), "status": status()}
                 if request.get("image"):
                     stored.add(request["id"])
                 elif request["id"] not in stored:
-                    raise bridge.BridgeError("unknown-background", request["id"])
-                return {"ok": True, "previous": "None", "background": request["id"], "status": fake.status()}
+                    raise bridge.BridgeError("unknown-image", request["id"])
+                prev = state["background"]
+                base = state["base_template"] if request.get("replace") else prev
+                state["background"] = request["id"]
+                if request.get("propagate"):
+                    state["notebook_template"] = request["id"]
+                return {"ok": True, "previous": prev, "base": base, "background": request["id"],
+                        "notebook_template": state["notebook_template"],
+                        "propagated": bool(request.get("propagate")), "status": status()}
             return fake.call(request, timeout)
 
         saved_upload, saved_sleep = bridge.upload, cli.time.sleep
-        bridge.call, bridge.upload = call, lambda path, name: uploads.append(name)
+        bridge.status, bridge.call, bridge.upload = status, call, lambda path, name: uploads.append(name)
         cli.time.sleep = lambda seconds: None
         try:
             with tempfile.TemporaryDirectory() as directory:
                 picture = os.path.join(directory, "p.png")
                 with open(picture, "wb") as handle:
                     handle.write(b"\x89PNG fake picture bytes")
-                first = cli.cmd_background(cli.Session(screenshot=None), [picture])
-                second = cli.cmd_background(cli.Session(screenshot=None), [picture])
-                other_fit = cli.cmd_background(cli.Session(screenshot=None), [picture, "--fit", "cover"])
+                first = cli.cmd_add_image(cli.Session(screenshot=None), [picture])
+                # Put page back on DotNarrow and repeat -> cache hit, no upload.
+                cleared = cli.cmd_add_image(cli.Session(screenshot=None), ["--clear"])
+                second = cli.cmd_add_image(cli.Session(screenshot=None), [picture])
+                # Different fit/box/blend -> new cache id and upload; still not propagated.
+                boxed = cli.cmd_add_image(cli.Session(screenshot=None),
+                                          [picture, "--box", "safe", "--blend", "multiply", "--replace"])
+                # Explicit --apply-to-new-pages propagates to notebook_template.
+                propagated = cli.cmd_add_image(cli.Session(screenshot=None),
+                                               [picture, "--fit", "cover", "--replace", "--apply-to-new-pages"])
+                listed = cli.cmd_add_image(cli.Session(screenshot=None), ["list"])
         finally:
             bridge.upload, cli.time.sleep = saved_upload, saved_sleep
+
         self.assertRegex(first["background"], r"^Agent_[0-9a-f]{12}$")
-        self.assertEqual((first["uploaded"], second["uploaded"], other_fit["uploaded"]), (True, False, True))
+        self.assertEqual(first["base"], "DotNarrow")
+        self.assertEqual(first["notebook_template"], "DotNarrow")
+        self.assertFalse(first["apply_to_new_pages"])
+        self.assertEqual(cleared["background"], "DotNarrow")
+        self.assertEqual((first["uploaded"], second["uploaded"], boxed["uploaded"], propagated["uploaded"]),
+                         (True, False, True, True))
         self.assertEqual(first["background"], second["background"])
-        self.assertNotEqual(first["background"], other_fit["background"])
-        self.assertEqual(len(uploads), 2)
-        self.assertEqual(first["undo"], "kobo-touch notebook background None")
+        self.assertNotEqual(first["background"], boxed["background"])
+        self.assertEqual(boxed["box"], {"x": 54, "y": 100, "width": 1296, "height": 1670})
+        self.assertEqual(boxed["blend"], "multiply")
+        self.assertFalse(boxed["apply_to_new_pages"])
+        self.assertEqual(boxed["notebook_template"], "DotNarrow")
+        self.assertTrue(propagated["apply_to_new_pages"])
+        self.assertEqual(propagated["notebook_template"], propagated["background"])
+        self.assertEqual(len(uploads), 3)
+        self.assertEqual(len(listed["images"]), 3)
+        self.assertEqual(first["undo"], "kobo-touch notebook add-image --clear")
+
+    def test_background_is_templates_only_and_propagates_by_default(self):
+        fake = self.install(FakeBridge())
+        seen = []
+
+        def call(request, timeout=30.0):
+            seen.append(request)
+            if request["op"] == "background":
+                return {"ok": True, "previous": "DotNarrow", "background": request["id"],
+                        "notebook_template": request["id"] if request.get("propagate", True) else "DotNarrow",
+                        "propagated": request.get("propagate", True), "status": fake.status()}
+            return fake.call(request, timeout)
+
+        saved_sleep = cli.time.sleep
+        bridge.call, cli.time.sleep = call, lambda seconds: None
+        try:
+            res = cli.cmd_background(cli.Session(screenshot=None), ["Ruled"])
+            page_only_res = cli.cmd_background(cli.Session(screenshot=None), ["Grid", "--this-page-only"])
+            with tempfile.TemporaryDirectory() as directory:
+                picture = os.path.join(directory, "photo.jpg")
+                with open(picture, "wb") as handle:
+                    handle.write(b"\xff\xd8\xff")
+                with self.assertRaises(cli.UsageError) as caught:
+                    cli.cmd_background(cli.Session(screenshot=None), [picture])
+            with self.assertRaises(cli.UsageError):
+                cli.cmd_background(cli.Session(screenshot=None), ["Agent_0123456789ab"])
+        finally:
+            cli.time.sleep = saved_sleep
+
+        self.assertTrue(res["apply_to_new_pages"])
+        self.assertEqual(res["notebook_template"], "Ruled")
+        self.assertFalse(page_only_res["apply_to_new_pages"])
+        self.assertEqual(page_only_res["notebook_template"], "DotNarrow")
+        self.assertIn("add-image", str(caught.exception))
 
     def test_default_box_is_the_safe_box_and_time_grows_with_page_load(self):
         session = cli.Session(screenshot=None, offline=True)
